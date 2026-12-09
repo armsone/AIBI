@@ -20,6 +20,7 @@ Object.defineProperty(HTMLInputElement.prototype, 'value', {
   set(v) { this._v = v; },
 });
 
+global.location = new URL('https://example.invalid/');
 global.window = {
   getComputedStyle() { return { display: 'block', visibility: 'visible', opacity: '1' }; },
   getSelection() { return { removeAllRanges() {}, addRange() {} }; },

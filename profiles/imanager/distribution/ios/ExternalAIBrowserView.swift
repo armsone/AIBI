@@ -950,7 +950,7 @@ struct ExternalAILoginSheet: View {
                 if didConfirmLogin {
                     confirmedBanner
                 }
-                ExternalAILoginProbeWebView(provider: provider, bridge: bridge)
+                ExternalAILoginProbeWebView(provider: provider, bridge: bridge, allowsClaudeLoginWindow: true)
                     .ignoresSafeArea(edges: .bottom)
             }
             .navigationTitle("\(provider.title) 로그인")
@@ -1334,6 +1334,7 @@ final class ExternalAILoginProbeBridge: ObservableObject {
 private struct ExternalAILoginProbeWebView: UIViewRepresentable {
     let provider: ExternalAIProvider
     @ObservedObject var bridge: ExternalAILoginProbeBridge
+    var allowsClaudeLoginWindow = false
 
     func makeCoordinator() -> Coordinator { Coordinator(bridge: bridge) }
 
@@ -1343,6 +1344,7 @@ private struct ExternalAILoginProbeWebView: UIViewRepresentable {
         // 이어지지만, 사파리의 쿠키 저장소와는 별개이며 제공사가 세션을 만료시키면 다시 로그인해야 한다.
         configuration.websiteDataStore = .default()
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 375, height: 667), configuration: configuration)
+        if allowsClaudeLoginWindow && provider == .claude { webView.uiDelegate = context.coordinator }
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         bridge.webView = webView
@@ -1354,12 +1356,15 @@ private struct ExternalAILoginProbeWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.stopLoading()
+        uiView.uiDelegate = nil
         uiView.navigationDelegate = nil
         coordinator.teardown(matching: uiView)
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        private weak var loginWindow: WKWebView?
+        private weak var loginController: UIViewController?
         private let bridge: ExternalAILoginProbeBridge
 
         init(bridge: ExternalAILoginProbeBridge) {
@@ -1367,7 +1372,44 @@ private struct ExternalAILoginProbeWebView: UIViewRepresentable {
         }
 
         func teardown(matching webView: WKWebView) {
+            closeLoginWindow()
             bridge.teardown(matching: webView)
+        }
+
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            guard action.targetFrame == nil, action.sourceFrame.isMainFrame,
+                  action.sourceFrame.securityOrigin.protocol == "https",
+                  action.sourceFrame.securityOrigin.host == "claude.ai",
+                  let url = action.request.url, url.scheme == "https", url.host == "accounts.google.com",
+                  url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+                  loginController?.presentingViewController == nil,
+                  var presenter = webView.window?.rootViewController else { return nil }
+            while let presented = presenter.presentedViewController { presenter = presented }
+            let child = WKWebView(frame: .zero, configuration: configuration)
+            child.uiDelegate = self
+            let page = UIViewController()
+            page.view = child
+            page.navigationItem.title = "Google 로그인"
+            page.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in self?.closeLoginWindow() })
+            let panel = UINavigationController(rootViewController: page)
+            loginWindow = child
+            loginController = panel
+            presenter.present(panel, animated: true)
+            return child
+        }
+
+        func webViewDidClose(_ webView: WKWebView) {
+            if webView === loginWindow { closeLoginWindow() }
+        }
+
+        private func closeLoginWindow() {
+            loginWindow?.stopLoading()
+            loginWindow?.uiDelegate = nil
+            loginController?.dismiss(animated: true)
+            loginController = nil
+            loginWindow = nil
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {

@@ -51,3 +51,30 @@ AI 제공자의 DOM과 출력 방식은 계약이 아닙니다. 변화는 예외
 4. **재진입 및 진단 보존**:
    - 초기화 후에는 `LOAD_NO_CACHE`로 1회 공식 루트 URL을 다시 로드합니다.
    - 쿠키 명칭 및 값은 메모리에서만 파싱하고 일체 저장·로깅하지 않으며, 고정 코드 단계(`auth_loop_detected`, `auth_recovery_started`, `auth_recovery_completed`, `auth_recovery_failed`)와 정수 지표만 개인정보 보호 진단 저장소에 남깁니다.
+
+## 2026-11-10: HTT에서 관찰한 ChatGPT·Perplexity 입력·본문 변화
+
+재사용 가능한 관찰 기록이며 host 제품 계약이 아닙니다.
+
+1. ChatGPT
+   - 현재 새 composer는 `[data-composer-body] [data-composer-markdown][contenteditable="true"][role="textbox"]`입니다. 관찰한 새 DOM에는 legacy `#prompt-textarea`가 없었고, 기존 selector는 호환용으로 유지했습니다.
+   - 짧은 user 본문은 `[data-markdown-text-tone="user-message"]`, assistant 본문은 `[data-markdown-text-style="assistant-message"]`입니다.
+   - 긴 일반 user 본문은 `[data-user-message-bubble="true"] [data-search-result-target] .whitespace-pre-wrap` 안에서 관찰되었습니다. tone 표식만 사용하면 자체 receipt를 놓칩니다. 후보는 union으로 모으고 중첩 중복을 제거한 뒤 DOM 순서로 처리합니다.
+   - script로 직렬화된 message에도 marker가 있었습니다. 전체 본문·SCRIPT 검색이나 AI 답변을 전달 증거로 쓰지 않습니다.
+2. Perplexity
+   - 실제 Lexical 편집기는 `.composer-editable[data-lexical-editor="true"][role="textbox"][contenteditable="true"]`입니다.
+   - user 본문은 `[data-message-bubble="right"] [data-renderer="lm"]`, assistant 최종 본문은 `[data-workflow-final-text] [data-renderer="lm"]`입니다.
+   - 전송 control은 정확한 aria-label `제출`, `type=button`, form 없음입니다. provider 양성 확인은 해당 composer 범위로 한정하며, 무관한 Pro 안내의 `type=submit` 버튼은 Send가 아닙니다.
+   - canonical/session/UUID URL은 기존 stable URL 정책과 호환됩니다.
+   - 입력 쓰기: 실제 public DOM 3종 비교(제출 0건)에서 여러 줄 본문을 `execCommand insertText`로만 넣으면 889→862로 줄바꿈 27개가 제거되었습니다. 본문을 한 줄(889)로 정규화해 `execCommand` native event만 쓰면(추가 `InputEvent`/`change` 없음) settled 889, marker 1이었습니다. 같은 한 줄 889에 명시적 composed `InputEvent(data=text)`와 `change`를 더하면 settled 1778, payload/marker 2회로 중복되었습니다.
+   - 따라서 Perplexity Lexical은 native `execCommand`만으로 이미 model에 반영되며 `InputEvent`를 더하면 중복됩니다. 최종 writer는 정규화한 본문 1회 insert와 추가 dispatch 없음이며, Range·1500ms 상한·동일 proof·touch guard는 유지합니다. Gemini Quill은 별도의 추가 `InputEvent`가 필요한 반대 의미이므로 공통 이벤트를 일괄 적용하거나 다른 runtime에 동기화하지 않습니다.
+3. 같은 소유 control의 clear는 비동기로 적용될 수 있습니다.
+   - 최대 1500ms MutationObserver로 기다리며, 동일 editor/doc/url/first user/sid와 clear 직후의 trusted activity generation이 유지되는지 확인합니다. 그 뒤 새 사용자 입력·클릭으로 generation이 변하면 성공 처리하지 않습니다.
+   - clear는 한 번만 수행하고 clear 전 raw 값이 변하지 않았을 때만 인정합니다. 검증된 빈 상태일 때만 touched/present를 reset합니다.
+   - 새 draft, stale, timeout은 상태를 유지합니다. clear 재시도나 receipt 약화는 없습니다.
+4. 증거 수준
+   - HTT 1.22.1 초기 설치본에서 실제 handoff, public page, report 저장·표시, ChatGPT 동일 대화 reply가 확인되었습니다.
+   - ChatGPT receipt 일반 본문 수정과 Perplexity 비동기 ack는 현재 source에 반영되었고 11개 소형 상태 assert가 통과했습니다. 최종 설치본 재실행은 TM 확인 대기 중입니다.
+   - 이전 11개 소형 상태 assert의 범위는 바뀌지 않았으며, 새 Lexical 이벤트 횟수가 기존 9개 helper case로 검증되었다고 주장하지 않습니다.
+   - ChatGPT 일반 본문 receipt는 이전에 불확실했으나 실제 재선택에서 재전송 없이 확인되어 정정합니다. 현재 최종 Perplexity native input 설치본의 UI 검증은 TM 확인 대기 중입니다.
+   - 모든 provider와 다른 앱은 검증되지 않았습니다.

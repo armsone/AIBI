@@ -44,12 +44,29 @@ function visibleElement() {
 
 global.File = FakeFile;
 global.DataTransfer = FakeDataTransfer;
+global.location = new URL('https://example.invalid/');
 global.window = {
   getComputedStyle() { return { display: 'block', visibility: 'visible', opacity: '1' }; },
+};
+const form = {
+  nodeType: 1,
+  tagName: 'FORM',
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+  querySelectorAll(selector) {
+    if (selector === 'textarea.composer') return [editor];
+    if (selector === '.preview') return previews;
+    return [];
+  },
+};
+const editor = {
+  ...visibleElement(),
+  parentElement: form,
+  closest(selector) { return selector === 'form' ? form : null; },
 };
 global.document = {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
   querySelectorAll(selector) {
+    if (selector === 'textarea.composer') return [editor];
     if (selector === 'input.image') return [input];
     if (selector === '.preview') return previews;
     return [];
@@ -60,7 +77,7 @@ require(path.resolve(__dirname, '..', 'packages', 'runtime', 'aibi-browser-runti
 const runtime = window.__AIBI_RUNTIME__;
 const config = {
   mediaCapabilities: { supportsImages: true, maxImagesPerTask: 20, requiresMultipleInputForBatch: true },
-  selectors: { attachmentInput: ['input.image'], attachmentTrigger: [], attachmentPreview: ['.preview'] },
+  selectors: { promptInput: ['textarea.composer'], attachmentInput: ['input.image'], attachmentTrigger: [], attachmentPreview: ['.preview'] },
 };
 const images = Array.from({ length: 20 }, (_, index) => ({
   dataUrl: 'data:image/jpeg;base64,AA==',
