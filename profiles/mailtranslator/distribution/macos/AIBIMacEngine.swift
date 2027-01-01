@@ -1,5 +1,7 @@
 import AppKit
+import HTTHTDCore
 import SwiftUI
+import HTTThemeCore
 import WebKit
 
 // AIBI(AI Browser Interface)의 macOS 네이티브 어댑터.
@@ -101,8 +103,8 @@ enum AIBIRegistry {
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         configuration.allowsAirPlayForMediaPlayback = false
         // 기본 WKWebView 사용자 에이전트에는 Safari 버전 표기가 없어 일부 공식 로그인 화면이 지원하지 않는 브라우저로 판단한다.
-        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        configuration.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
+        configuration.applicationNameForUserAgent = SystemSafariVersion.applicationName
+        ScrollGestureWeb.prepare(configuration)
         return configuration
     }
 
@@ -195,7 +197,7 @@ private final class AIBICoverView: NSView {
     override var isOpaque: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = (fixedColor?.withAlphaComponent(1) ?? NSColor.windowBackgroundColor).cgColor
+            layer?.backgroundColor = (fixedColor?.withAlphaComponent(1) ?? NSColor.htt(HTTThemeSnapshot.app.paper)).cgColor
         }
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -911,7 +913,7 @@ final class AIBIRunner {
                 existing.removeFromSuperview()
                 existing.interactive = true
                 status?.isVisible = true
-                let resultWindow = AIBIBrowserWindow(title: "\(config.provider.title) — HTT 외부 AI", header: AIBITaskHeader(), webView: existing)
+                let resultWindow = AIBIBrowserWindow(title: "\(config.provider.title) — 한툴 외부 AI", header: AIBITaskHeader(), webView: existing)
                 resultWindow.onUserClose = { [weak self] in self?.window = nil; self?.cancel() }
                 window = resultWindow
                 resultWindow.show()
@@ -981,7 +983,7 @@ final class AIBIRunner {
         let webView = makeWebView(interactive: true)
         self.webView = webView
         status?.isVisible = true
-        let window = AIBIBrowserWindow(title: "\(config.provider.title) — HTT 외부 AI",
+        let window = AIBIBrowserWindow(title: "\(config.provider.title) — 한툴 외부 AI",
                                        header: AIBITaskHeader(), webView: webView)
         window.onUserClose = { [weak self] in
             // 사용자가 창을 닫으면 작업을 취소한다(이미 닫히는 창을 다시 닫지 않음).
@@ -1288,7 +1290,7 @@ private struct AIBITaskHeader: View {
                 Button("응답 적용") { runner.applyManual(pasted) }
                     .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if let error = status.manualError {
-                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.httWarn)
                 }
             }
             TextEditor(text: $pasted)
@@ -1446,7 +1448,7 @@ final class AIBIAccounts {
         }
         .font(.callout)
         .padding(12)
-        let window = AIBIBrowserWindow(title: "\(provider.title) 로그인 — HTT", header: header, webView: webView)
+        let window = AIBIBrowserWindow(title: "\(provider.title) 로그인 — 한툴", header: header, webView: webView)
         window.onUserClose = { [weak self] in
             guard let self, generation == self.loginGeneration else { return }
             self.loginGeneration += 1

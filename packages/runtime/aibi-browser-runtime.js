@@ -16,6 +16,30 @@
     return;
   }
 
+// AIBI_GATE_BEGIN
+function aibiGate(s) {
+  if (s.cancelled || s.stale || s.error || s.challenge || s.loginRequired) {
+    return "block";
+  }
+  if (s.ambiguous || s.attachmentsReady === false) {
+    return "wait";
+  }
+  if (s.phase === "send") {
+    if (s.ready === true && !s.attempted && !s.generating) {
+      return "send";
+    }
+    return "wait";
+  }
+  if (s.phase === "result") {
+    if (s.fresh === true && s.stable === true && !s.generating && !s.applied) {
+      return "accept";
+    }
+    return "wait";
+  }
+  return "block";
+}
+// AIBI_GATE_END
+
   const RUNTIME = {};
   let submitDispatched = false;
   // One-way per page: provider generation (existing stopButton selectors) was seen before our own
@@ -1012,6 +1036,22 @@
         if (sendReadiness.samples < GEMINI_SEND_STABLE_SAMPLES || now - sendReadiness.since < GEMINI_SEND_STABLE_MS) return notReady;
         stableSamples = Math.min(1000, sendReadiness.samples);
       }
+      // Final send decision. `ready` is proven by the checks above. A staged but uncommitted batch
+      // means the attachments are partial. Cancellation, task generation and the requested preview
+      // count are host-owned and not exposed here; the host must check them before calling.
+      const decision = aibiGate({
+        phase: 'send',
+        ready: true,
+        attempted: submitDispatched,
+        generating: generationObserved || generationVisible(config),
+        attachmentsReady: !RUNTIME.__attachmentBatch,
+        loginRequired: isVisible(queryFirst(config.selectors.loginIndicator)),
+        challenge: isVisible(queryFirst(config.selectors.challengeIndicator)),
+      });
+      if (decision !== 'send') {
+        sendReadiness = null;
+        return notReady;
+      }
       submitDispatched = true;
       sendReadiness = null;
       emitDiagnostic('send_attempted', isGemini ? {attempt: 1, stable_samples: stableSamples} : {attempt: 1});
@@ -1130,10 +1170,20 @@
         }
       }
 
+      // Result readiness (challenge and provider error already returned above). `stable: true` only
+      // admits a candidate into the host's stabilizer: repeated-sample stability, cancellation, task
+      // generation, validation and apply-once are host-owned and not exposed to this runtime.
+      const isCandidate = aibiGate({
+        phase: 'result',
+        fresh: hasNewAnswer && rawText.trim().length > 0,
+        stable: true,
+        generating: isGenerating,
+      }) === 'accept';
+
       return JSON.stringify({
         success: true,
         data: {
-          phase: isGenerating ? 'GENERATING' : (hasNewAnswer && rawText.trim().length > 0 ? 'STABILIZING' : 'WAITING'),
+          phase: isGenerating ? 'GENERATING' : (isCandidate ? 'STABILIZING' : 'WAITING'),
           isGenerating: isGenerating,
           hasNewAnswer: hasNewAnswer,
           assistantCount: assistantEls.length,

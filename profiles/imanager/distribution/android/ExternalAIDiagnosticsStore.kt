@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.SystemClock
 import android.util.AtomicFile
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -43,6 +44,10 @@ class ExternalAIDiagnosticsStore(context: Context) {
         val events = run.getJSONArray("events")
         if (events.length() >= 400) return
         val capped = events.length() == 399
+        // Same allowlisted stage and bounded integers as the file, so a release build leaves a device trace.
+        if (event != "bridge_snapshot" && !event.startsWith("request_")) {
+            Log.d("AIBIDiag", "${run.optString("provider")} $event ${safeMetrics(metrics)}")
+        }
         events.put(JSONObject().put("stage", if (capped) "event_limit_reached" else event)
             .put("elapsedMilliseconds", (SystemClock.elapsedRealtime() - started).coerceIn(0, 86_400_000))
             .put("metrics", if (capped) JSONObject() else safeMetrics(metrics)))
@@ -126,6 +131,7 @@ class ExternalAIDiagnosticsStore(context: Context) {
         private val stages = setOf(
             "run_started", "media_preparation_started", "media_prepared", "media_preparation_failed",
             "browser_loaded", "browser_load_failed", "bridge_ready", "bridge_failed", "composer_found", "composer_missing",
+            "composer_cleared", "composer_draft_present",
             "attachment_started", "attachment_input_found", "attachment_input_missing", "attachment_dispatched",
             "attachment_progress", "attachment_ready", "attachment_failed", "attachment_timeout", "prompt_inserted", "prompt_failed",
             "send_ready", "send_attempted", "send_blocked", "send_observed", "send_timeout", "generation_started",

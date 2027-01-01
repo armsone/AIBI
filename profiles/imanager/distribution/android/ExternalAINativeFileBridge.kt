@@ -16,6 +16,10 @@ class ExternalAINativeAttachmentBatch private constructor(
 ) {
     private var nextSingleIndex = 0
 
+    /** 파일 패널에 사진을 이미 넘겼는지. 넘긴 뒤에는 다른 경로로 다시 올리지 않는다. */
+    val hasDelivered: Boolean
+        @Synchronized get() = nextSingleIndex > 0
+
     @Synchronized
     fun handleFileChooser(
         callback: ValueCallback<Array<Uri>>,

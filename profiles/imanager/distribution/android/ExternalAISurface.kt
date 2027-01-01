@@ -118,6 +118,8 @@ fun ExternalAISurface(
     onClose: () -> Unit,
     onLoginSuccess: () -> Unit = {},
     onImport: (String) -> Unit = {},
+    onImportWithImage: ((String, ByteArray?) -> Unit)? = null,
+    expectImage: Boolean = false,
     onSubmitted: () -> Unit = {},
     onError: (String?) -> Unit = {},
     autoImportOnComplete: Boolean = true,
@@ -183,6 +185,14 @@ fun ExternalAISurface(
     var nativeAttachmentBatch by remember { mutableStateOf(ExternalAINativeAttachmentBatch.EMPTY) }
     var nativeAttachmentPreparationFailed by remember { mutableStateOf(false) }
     var hasAttachedBatch by remember(attachments) { mutableStateOf(attachments.isEmpty()) }
+    // 첨부는 작업당 자동 1회다. 실패해 넘어온 화면은 처음부터 사용자가 직접 확인한다.
+    var attachAttempted by remember(attachments) {
+        mutableStateOf(fallbackReason == ExternalAIFallbackReason.ATTACHMENT_FAILED)
+    }
+    var composerPrepared by remember(attachments) {
+        mutableStateOf(fallbackReason == ExternalAIFallbackReason.ATTACHMENT_FAILED)
+    }
+    var sawEmptyComposer by remember(attachments) { mutableStateOf(false) }
     val fillEpoch = remember { intArrayOf(0) }
 
     // Visible OAuth child window. closeKind: 1 page closed itself, 2 user closed, 3 disallowed navigation,
@@ -406,32 +416,56 @@ fun ExternalAISurface(
             submitPromptWhenReady(wv, baselineForSubmission)
             return@LaunchedEffect
         }
+        // 로드 중의 이동은 이 effect 를 다시 시작한다. 페이지가 끝난 뒤에만 작성창을 만진다.
+        if (!isPageReady) return@LaunchedEffect
         // A navigation cancels this effect mid-loop; without the reset the sheet kept saying "채우는 중" on a
         // later login page. The epoch keeps a late cancelled finally from clearing a newer fill's flag.
         val epoch = ++fillEpoch[0]
         isAutoFilling = true
         try {
         fillFailed = false
-        val startTime = System.currentTimeMillis()
         var baselineCaptured = false
         var baselineCount = 0
         var attachmentHandled = attachments.isEmpty() || hasAttachedBatch
 
+        if (!composerPrepared) {
+            val startsWithDraft = activeFallbackReason == ExternalAIFallbackReason.COMPOSER_HAS_DRAFT
+            if (startsWithDraft || !wv.prepareFreshAIBIComposer(provider) { record("composer_cleared") }) {
+                record("composer_draft_present")
+                activeFallbackReason = ExternalAIFallbackReason.COMPOSER_HAS_DRAFT
+                wv.awaitAIBIComposer(provider) { it.count == 0 && it.own == 0 }
+                activeFallbackReason = null
+            }
+            composerPrepared = true
+        }
+
         if (!attachmentHandled) {
-            record("attachment_started", mapOf("expected_count" to attachments.size))
-            attachmentHandled = attachOrderedPhotosToProvider(wv, provider, attachments)
+            if (!attachAttempted) {
+                attachAttempted = true
+                record("attachment_started", mapOf("expected_count" to attachments.size))
+                attachmentHandled = attachOrderedPhotosToProvider(wv, provider, attachments) {
+                    nativeAttachmentBatch.hasDelivered
+                }
+                if (!attachmentHandled) {
+                    record("attachment_failed")
+                    record("manual_takeover")
+                }
+            }
             if (!attachmentHandled) {
-                record("attachment_failed")
-                record("manual_takeover")
                 activeFallbackReason = ExternalAIFallbackReason.ATTACHMENT_FAILED
-                detectedFallbackReason = ExternalAIFallbackReason.ATTACHMENT_FAILED
                 isAutoFilling = false
-                fillFailed = true
-                return@LaunchedEffect
+                wv.awaitAIBIComposer(provider) { state ->
+                    if (state.count == 0 && state.own == 0) sawEmptyComposer = true
+                    state.count == attachments.size && (state.own == attachments.size || sawEmptyComposer)
+                }
+                activeFallbackReason = null
+                detectedFallbackReason = null
+                attachmentHandled = true
             }
             hasAttachedBatch = true
             record("attachment_ready", mapOf("attached_count" to attachments.size))
         }
+        val startTime = System.currentTimeMillis()
 
         while (isActive && !taskCancelled && webViewRef === wv && System.currentTimeMillis() - startTime < 45_000L && !hasSubmittedPrompt && !hasImportedAnswer) {
             if (isPageReady) {
@@ -499,7 +533,7 @@ fun ExternalAISurface(
                 return@LaunchedEffect
             }
 
-            val script = ExternalAIScripts.extractAnswerScript(provider)
+            val script = ExternalAIScripts.extractAnswerScript(provider, includeImage = expectImage)
             val answerRes = suspendCancellableCoroutine<String?> { cont ->
                 wv.evaluateJavascript(script) { if (cont.isActive) cont.resume(it) }
             }
@@ -511,14 +545,33 @@ fun ExternalAISurface(
                 latestAnswer = poll.text
             }
 
-            val nextStability = ExternalAIStabilityReducer.step(stabilityState, poll)
+            val nextStability = ExternalAIStabilityReducer.step(stabilityState, poll, requireImage = expectImage)
             stabilityState = nextStability
 
             if (nextStability.isStable && nextStability.stableAnswer != null) {
                 val stableText = nextStability.stableAnswer
                 extractedAnswer = stableText
                 if (autoImportOnComplete && !hasImportedAnswer) {
-                    importAnswer(stableText)
+                    val imageBytes = if (expectImage) {
+                        wv.captureExternalAIImage(provider, expectedImageUrl = poll.imageUrl)
+                    } else null
+                    if (expectImage && imageBytes == null && stableText.isBlank()) {
+                        val msg = "웹툰 이미지를 가져오지 못했어요. 다시 시도해 주세요."
+                        record("generation_failed")
+                        taskCancelled = true
+                        detectedErrorMessage = msg
+                        isGenerating = false
+                        onError(msg)
+                        return@LaunchedEffect
+                    }
+                    if (onImportWithImage != null) {
+                        hasImportedAnswer = true
+                        record("result_applied", mapOf("response_length" to stableText.length))
+                        record("run_completed")
+                        onImportWithImage(stableText, imageBytes)
+                    } else {
+                        importAnswer(stableText)
+                    }
                     return@LaunchedEffect
                 }
             }
@@ -526,14 +579,26 @@ fun ExternalAISurface(
     }
 
     // 남은 시간 역카운터
-    LaunchedEffect(hasSubmittedPrompt, hasImportedAnswer, taskCancelled) {
+    LaunchedEffect(hasSubmittedPrompt, hasImportedAnswer, taskCancelled, expectImage) {
         if (hasSubmittedPrompt && !hasImportedAnswer && !taskCancelled) {
+            val timeoutSeconds = if (expectImage) 180L else ExternalAITimerFormatter.GENERATION_TIMEOUT_SECONDS
             elapsedSeconds = 0L
             while (isActive && !hasImportedAnswer && !taskCancelled) {
                 delay(1000L)
                 elapsedSeconds += 1L
-                if (elapsedSeconds >= ExternalAITimerFormatter.GENERATION_TIMEOUT_SECONDS) {
-                    val message = "1분 59초 동안 답변이 없어서 중단했어요. 다시 시도해 주세요."
+                if (elapsedSeconds >= timeoutSeconds) {
+                    if (expectImage && latestAnswer.isNotBlank() && onImportWithImage != null && !hasImportedAnswer) {
+                        hasImportedAnswer = true
+                        record("result_applied", mapOf("response_length" to latestAnswer.length))
+                        record("run_completed")
+                        onImportWithImage(latestAnswer, null)
+                        break
+                    }
+                    val message = if (expectImage) {
+                        "3분 동안 웹툰 답변이 없어서 중단했어요. 다시 시도해 주세요."
+                    } else {
+                        "1분 59초 동안 답변이 없어서 중단했어요. 다시 시도해 주세요."
+                    }
                     record("generation_failed")
                     taskCancelled = true
                     webViewRef?.evaluateJavascript(ExternalAIScripts.cancelTaskScript(), null)
@@ -616,7 +681,8 @@ fun ExternalAISurface(
                             submitFailed = submitFailed,
                             isAutoFilling = isAutoFilling,
                             fillFailed = fillFailed,
-                            elapsedSeconds = elapsedSeconds
+                            elapsedSeconds = elapsedSeconds,
+                            timeoutSeconds = if (expectImage) 180L else ExternalAITimerFormatter.GENERATION_TIMEOUT_SECONDS
                         ),
                         fontSize = 12.sp,
                         color = if (detectedErrorMessage != null) BrandTheme.red else BrandTheme.labelSecondary(appearance),
@@ -676,17 +742,18 @@ fun ExternalAISurface(
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val generationTimeoutSeconds = if (expectImage) 180L else ExternalAITimerFormatter.GENERATION_TIMEOUT_SECONDS
                     Row(Modifier.fillMaxWidth()) {
                         Text("답변을 기다리는 중", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.weight(1f))
                         Text(
-                            ExternalAITimerFormatter.formatWaitingStatus(elapsedSeconds),
+                            ExternalAITimerFormatter.formatWaitingStatus(elapsedSeconds, generationTimeoutSeconds),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                     LinearProgressIndicator(
-                        progress = { ExternalAITimerFormatter.progress(elapsedSeconds) },
+                        progress = { ExternalAITimerFormatter.progress(elapsedSeconds, generationTimeoutSeconds) },
                         modifier = Modifier.fillMaxWidth(),
                         color = BrandTheme.accent
                     )
@@ -1269,7 +1336,8 @@ internal suspend fun attachOrderedPhotosToProvider(
     webView: WebView,
     provider: DirectAIProvider,
     attachments: List<ExternalAIAttachment>,
-    timings: ExternalAITimingProfile = ExternalAITimingProfile.DEFAULT
+    timings: ExternalAITimingProfile = ExternalAITimingProfile.DEFAULT,
+    chooserDelivered: () -> Boolean = { false }
 ): Boolean {
     currentCoroutineContext().ensureActive()
     if (attachments.isEmpty()) return true
@@ -1289,43 +1357,15 @@ internal suspend fun attachOrderedPhotosToProvider(
     // ChatGPT may expose a hydrated image input before its attachment menu is opened. Prefer it
     // when available; otherwise open the nested `+ -> Photos` flow without promoting the hidden
     // browser above the opaque host surface.
+    // Claude·ChatGPT 는 파일 입력에 바로 넣는다. 2027-01 실기기: 숨은 WebView 에서 + 메뉴를 눌러도 파일
+    // 패널이 열리지 않았고, 메뉴가 열린 동안 작성창이 가려져 미리보기가 0장으로 읽혔다.
+    val directInputOnly = provider == DirectAIProvider.CLAUDE || provider == DirectAIProvider.OPEN_AI
     var observedCount = baselineCount
-    while (observedCount < expectedTotal && System.currentTimeMillis() < deadline) {
-        val directInputOpened = if (provider == DirectAIProvider.OPEN_AI) {
-            var target = ExternalAIScripts.parseSubmitPoint(
-                webView.evaluateForAIBI(ExternalAIScripts.attachmentImageInputTargetScript(provider))
-            )
-            if (target != null) {
-                webView.requestFocusFromTouch()
-                webView.dispatchTrustedTap(target)
-            } else {
-                // Opening ChatGPT's ordinary plus control does not itself invoke a privileged
-                // file operation, so the DOM click is safe here. The resulting Photos action
-                // is then activated with the trusted Android touch required by WebChromeClient.
-                webView.evaluateForAIBI(ExternalAIScripts.openAttachmentTriggerScript(provider))
-                delay(350L)
-                target = ExternalAIScripts.parseSubmitPoint(
-                    webView.evaluateForAIBI(ExternalAIScripts.attachmentMenuActionTargetScript(provider))
-                )
-                if (target != null) {
-                    webView.requestFocusFromTouch()
-                    webView.dispatchTrustedTap(target)
-                }
-            }
-            Log.d(
-                "AIBIDirectAttachment",
-                "provider=${provider.name} inputFound=${target != null} trusted=${target != null}"
-            )
-            target != null
-        } else {
-            false
-        }
-
-        // Other providers, and future ChatGPT pages without the direct image input, retain the
-        // trusted native-touch path because some sites reject HTMLElement.click().
-        // Navigation can finish before the provider hydrates its attachment portal. Keep the
+    while (!directInputOnly && observedCount < expectedTotal && System.currentTimeMillis() < deadline) {
+        // Other providers use the trusted native-touch path because some sites reject
+        // HTMLElement.click(). Navigation can finish before the provider hydrates its attachment portal. Keep the
         // browser hidden and retry instead of exposing the visible fallback immediately.
-        if (!directInputOpened && !webView.openAttachmentChooserWithTrustedTouch(provider)) {
+        if (!webView.openAttachmentChooserWithTrustedTouch(provider)) {
             delay(timings.attachmentCadenceMs)
             continue
         }
@@ -1350,6 +1390,18 @@ internal suspend fun attachOrderedPhotosToProvider(
             delay(timings.attachmentCadenceMs)
         }
         if (observedCount <= previousCount) break
+    }
+
+    // 파일 패널이 이미 사진을 받았다면 미리보기만 더 기다린다. 다시 올리면 같은 사진이 두 장이 된다.
+    if (chooserDelivered()) {
+        while (System.currentTimeMillis() < deadline) {
+            val state = webView.evaluateForAIBI(
+                ExternalAIScripts.checkAttachmentConfirmedScript(provider, expectedTotal)
+            )
+            if (ExternalAIScripts.parseAttachmentPreviewCount(state) == expectedTotal) return true
+            delay(timings.attachmentCadenceMs)
+        }
+        return false
     }
 
     // Keep the standard DataTransfer path as a provider-compatible fallback.
@@ -1400,6 +1452,59 @@ internal suspend fun WebView.dispatchAIBISubmitOnce(provider: DirectAIProvider, 
     onClaimed()
     dispatchTrustedTap(point)
     return true
+}
+
+private const val COMPOSER_STABLE_SAMPLES = 5
+private const val COMPOSER_SAMPLE_MS = 500L
+
+/**
+ * 첨부 전에 작성창이 비어 있는지 확인한다. 제공사는 저장된 초안을 늦게 복원하므로(2027-01 Claude 관측)
+ * 같은 상태가 이어질 때만 판단한다. 남은 것이 이 앱의 사본뿐이면 지우고, 사용자의 초안이면 false 다.
+ */
+internal suspend fun WebView.prepareFreshAIBIComposer(
+    provider: DirectAIProvider,
+    onCleared: () -> Unit = {}
+): Boolean {
+    val deadline = SystemClock.elapsedRealtime() + 20_000L
+    var previous: ExternalAIScripts.ComposerState? = null
+    var stable = 0
+    while (SystemClock.elapsedRealtime() < deadline) {
+        val state = ExternalAIScripts.parseComposerState(
+            evaluateForAIBI(ExternalAIScripts.composerStateScript(provider))
+        )
+        stable = if (state.ready && state == previous) stable + 1 else 0
+        previous = state
+        if (stable >= COMPOSER_STABLE_SAMPLES) {
+            if (state.count == 0 && state.own == 0) return true
+            if (state.own == 0 || state.count > state.own || !state.ownText) return false
+            if (evaluateForAIBI(ExternalAIScripts.removeOwnAttachmentScript(provider)) != "true") return false
+            onCleared()
+            stable = 0
+        }
+        delay(COMPOSER_SAMPLE_MS)
+    }
+    // 입력창이 끝내 없으면(로그인 화면 등) 기존 입력 단계가 실패를 알린다.
+    val last = previous ?: return true
+    return last.count == 0 && last.own == 0
+}
+
+/** 사용자가 화면에서 직접 정리하거나 첨부할 때까지 기다린다. 앱은 여기서 파일을 올리지 않는다. */
+internal suspend fun WebView.awaitAIBIComposer(
+    provider: DirectAIProvider,
+    accept: (ExternalAIScripts.ComposerState) -> Boolean
+) {
+    var previous: ExternalAIScripts.ComposerState? = null
+    var stable = 0
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val state = ExternalAIScripts.parseComposerState(
+            evaluateForAIBI(ExternalAIScripts.composerStateScript(provider))
+        )
+        stable = if (state.ready && state == previous) stable + 1 else 0
+        previous = state
+        if (stable >= COMPOSER_STABLE_SAMPLES && accept(state)) return
+        delay(COMPOSER_SAMPLE_MS)
+    }
 }
 
 internal suspend fun WebView.drainAIBIDiagnostics(
@@ -1526,13 +1631,14 @@ private fun statusSubtitleText(
     submitFailed: Boolean,
     isAutoFilling: Boolean,
     fillFailed: Boolean,
-    elapsedSeconds: Long
+    elapsedSeconds: Long,
+    timeoutSeconds: Long = ExternalAITimerFormatter.GENERATION_TIMEOUT_SECONDS
 ): String {
     if (mode.isLogin) return if (provider == DirectAIProvider.OPEN_AI) "공식 웹사이트" else "공식 로그인 페이지"
     if (detectedErrorMessage != null) return detectedErrorMessage
     if (hasImportedAnswer) return "답변을 가져왔어요"
     if (isGenerating || hasSubmittedPrompt) {
-        return ExternalAITimerFormatter.formatWaitingStatus(elapsedSeconds)
+        return ExternalAITimerFormatter.formatWaitingStatus(elapsedSeconds, timeoutSeconds)
     }
     if (latestAnswer.isNotBlank()) return "답변이 끝나가는 중이에요…"
     if (!isPageReady) return "페이지를 불러오는 중…"
@@ -1565,4 +1671,89 @@ private fun ActionButton(
         Icon(icon, contentDescription = null, tint = BrandTheme.accent, modifier = Modifier.size(14.dp))
         Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BrandTheme.accent)
     }
+}
+
+internal suspend fun WebView.captureExternalAIImage(
+    provider: DirectAIProvider,
+    expectedImageUrl: String? = null
+): ByteArray? {
+    val raw = evaluateForAIBI(ExternalAIScripts.extractStableImageScript(provider, expectedImageUrl))
+    val target = ExternalAIScripts.parseStableImageCaptureResult(raw)
+    if (!target.found) return null
+
+    decodeExternalAIImage(target.dataUrl)?.let { return it }
+
+    if (target.left < 0f || target.top < 0f || target.width <= 0f || target.height <= 0f ||
+        target.left + target.width > 1f || target.top + target.height > 1f
+    ) {
+        return null
+    }
+    delay(150L)
+
+    val cropped = withContext(Dispatchers.Main) {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return@withContext null
+        val full = runCatching { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }.getOrNull()
+            ?: return@withContext null
+        var crop: Bitmap? = null
+        try {
+            val canvas = android.graphics.Canvas(full)
+            draw(canvas)
+            val left = (target.left * w).toInt()
+            val top = (target.top * h).toInt()
+            val cropW = (target.width * w).toInt()
+            val cropH = (target.height * h).toInt()
+            if (left < 0 || top < 0 || cropW <= 1 || cropH <= 1 || left + cropW > w || top + cropH > h) {
+                return@withContext null
+            }
+            crop = Bitmap.createBitmap(full, left, top, cropW, cropH)
+            crop
+        } finally {
+            if (crop !== full) {
+                full.recycle()
+            }
+        }
+    } ?: return null
+
+    return withContext(Dispatchers.IO) {
+        try {
+            val maxDim = 1080
+            val finalBitmap = if (maxOf(cropped.width, cropped.height) > maxDim) {
+                val scale = maxDim.toFloat() / maxOf(cropped.width, cropped.height)
+                val sw = (cropped.width * scale).toInt().coerceAtLeast(1)
+                val sh = (cropped.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(cropped, sw, sh, true).also {
+                    if (it !== cropped) cropped.recycle()
+                }
+            } else {
+                cropped
+            }
+            try {
+                java.io.ByteArrayOutputStream().use { out ->
+                    if (finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        out.toByteArray().takeIf { it.isNotEmpty() && it.size <= 10 * 1024 * 1024 }
+                    } else null
+                }
+            } finally {
+                finalBitmap.recycle()
+            }
+        } catch (_: Throwable) {
+            cropped.recycle()
+            null
+        }
+    }
+}
+
+internal suspend fun decodeExternalAIImage(dataUrl: String?): ByteArray? = withContext(Dispatchers.IO) {
+    if (!dataUrl.isNullOrBlank() && dataUrl.startsWith("data:image/")) {
+        val commaIdx = dataUrl.indexOf(',')
+        if (commaIdx > 0 && commaIdx + 1 < dataUrl.length) {
+            val bytes = runCatching {
+                android.util.Base64.decode(dataUrl.substring(commaIdx + 1), android.util.Base64.DEFAULT)
+            }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty() && bytes.size <= 10 * 1024 * 1024) return@withContext bytes
+        }
+    }
+    null
 }

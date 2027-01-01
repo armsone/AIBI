@@ -81,9 +81,10 @@ struct ExternalAIHiddenAutomatorView: View {
     let provider: ExternalAIProvider
     let prompt: String
     var attachments: [AIBIMediaAttachment] = []
+    var expectsImage: Bool = false
     let generationID: UUID?
     var onSubmitted: ((Date) -> Void)? = nil
-    let onSuccess: (String) -> Void
+    let onSuccess: (String, Data?) -> Void
     let onFallback: (ExternalAIFallbackReason) -> Void
     let onError: (String) -> Void
 
@@ -94,6 +95,10 @@ struct ExternalAIHiddenAutomatorView: View {
     @State private var hasAttemptedAttach = false
     @State private var attachConfirmed = false
     @State private var hasPreparedFreshComposer = false
+    /// 웹툰 응답 대기 Task와 그 Task가 속한 실행 표지. 요청 전환·취소·화면 해제 때 표지를 바꾸고 Task를
+    /// 끊어, 늦게 도착한 결과가 새 요청의 화면을 건드리지 못하게 한다.
+    @State private var webtoonTask: Task<Void, Never>?
+    @State private var runToken = UUID()
 
     var body: some View {
         ExternalAIWebView(provider: provider, bridge: bridge)
@@ -103,6 +108,7 @@ struct ExternalAIHiddenAutomatorView: View {
                 await handleNavigationUpdate()
             }
             .onChange(of: generationID) { _, _ in
+                cancelWebtoonWait()
                 hasSubmitted = false
                 hasImported = false
                 hasTriggeredFallback = false
@@ -110,20 +116,25 @@ struct ExternalAIHiddenAutomatorView: View {
                 attachConfirmed = false
                 hasPreparedFreshComposer = false
             }
+            .onDisappear {
+                cancelWebtoonWait()
+            }
             .onChange(of: bridge.isAnswerStable) { _, stable in
+                // 웹툰 요청은 글 답변 안정 여부와 무관하게 이미지 도착을 기다리는 별도 경로가 처리한다.
+                guard !expectsImage else { return }
                 guard stable, !bridge.latestAnswer.isEmpty, !hasImported, !hasTriggeredFallback else { return }
                 hasImported = true
                 let cleaned = ExternalAIBrowserSheet.cleanedImportedAnswer(bridge.latestAnswer, provider: provider)
-                if !cleaned.isEmpty {
-                    UIPasteboard.general.string = cleaned
-                    onSuccess(cleaned)
-                }
+                guard !cleaned.isEmpty else { return }
+                copyResultToClipboard(cleaned)
+                onSuccess(cleaned, nil)
             }
             .onChange(of: bridge.isGenerating) { _, isGen in
                 if isGen, !hasSubmitted {
                     hasSubmitted = true
                     onSubmitted?(Date())
                 }
+                if isGen { startWebtoonWaitIfNeeded() }
             }
             .onChange(of: bridge.interactionReason) { _, reason in
                 guard let reason, !hasImported, !hasTriggeredFallback else { return }
@@ -244,6 +255,34 @@ struct ExternalAIHiddenAutomatorView: View {
         }
     }
 
+    private func cancelWebtoonWait() {
+        runToken = UUID()
+        webtoonTask?.cancel()
+        webtoonTask = nil
+    }
+
+    /// 전송이 확인된 뒤 한 번만 시작한다. 이번 요청이 만든 첫 새 어시스턴트 턴의 이미지가 준비되면 바로 가져오고,
+    /// 글이 비어 있으면 호출한 쪽이 원래 입력을 캡션으로 쓴다.
+    private func startWebtoonWaitIfNeeded() {
+        guard expectsImage, webtoonTask == nil, !hasImported, !hasTriggeredFallback else { return }
+        let token = runToken
+        webtoonTask = Task { @MainActor in
+            let result = await bridge.awaitWebtoonResult()
+            guard !Task.isCancelled, token == runToken, !hasImported, !hasTriggeredFallback else { return }
+            guard let result else {
+                // 오류·사용자 개입은 각 onChange가 정확한 안내로 처리한다. 그 외에는 응답이 끝내 오지 않은 경우다.
+                guard bridge.detectedError == nil, bridge.interactionReason == nil else { return }
+                hasTriggeredFallback = true
+                onError("이미지 응답을 받지 못했어요. 다시 시도해 주세요.")
+                return
+            }
+            hasImported = true
+            let cleaned = ExternalAIBrowserSheet.cleanedImportedAnswer(result.text, provider: provider)
+            if !cleaned.isEmpty { copyResultToClipboard(cleaned) }
+            onSuccess(cleaned, result.image)
+        }
+    }
+
     private func submitPromptWhenReady() async -> Bool {
         guard !hasSubmitted else { return true }
         let deadline = Date().addingTimeInterval(15)
@@ -251,6 +290,7 @@ struct ExternalAIHiddenAutomatorView: View {
             if await bridge.submitPrompt() {
                 hasSubmitted = true
                 onSubmitted?(Date())
+                startWebtoonWaitIfNeeded()
                 return true
             }
             // 전송 시도 전에 페이지가 넣은 문구를 교체했다면 기다려도 일치할 수 없다. 호출 루프가 다시 채운다.
@@ -262,6 +302,11 @@ struct ExternalAIHiddenAutomatorView: View {
     }
 }
 
+private func copyResultToClipboard(_ text: String) {
+    guard !QAUserStateGuard.isActive else { return }
+    UIPasteboard.general.string = text
+}
+
 /// ChatGPT·Gemini·Claude 웹사이트를 앱 안에서 열어 프롬프트를 채워 넣고,
 /// 완성된 답변을 감지해 가져올 수 있게 해 주는 화면.
 /// 사용자 개입이 필요한 경우 상단에 안내 배너를 함께 표시한다.
@@ -269,10 +314,11 @@ struct ExternalAIBrowserSheet: View {
     let provider: ExternalAIProvider
     let prompt: String
     var attachments: [AIBIMediaAttachment] = []
+    var expectsImage: Bool = false
     var fallbackReason: ExternalAIFallbackReason? = nil
     var onSubmitted: ((Date) -> Void)? = nil
     var onError: ((String) -> Void)? = nil
-    let onImport: (String) -> Void
+    let onImport: (String, Data?) -> Void
     let onManualCopyFallback: () -> Void
     var onDismiss: (() -> Void)? = nil
 
@@ -292,6 +338,9 @@ struct ExternalAIBrowserSheet: View {
     @State private var needsManualAttach = false
     @State private var composerPreparation: ComposerPreparation = .notStarted
     @State private var refillTask: Task<Void, Never>?
+    /// 웹툰 응답 대기 Task와 실행 표지(취소·닫기 뒤 늦은 콜백 무시용).
+    @State private var webtoonTask: Task<Void, Never>?
+    @State private var runToken = UUID()
 
     /// 첫 자동 첨부 직전에 한 번만 수행하는 작성창 정리 상태.
     /// `.inProgress`는 await 이전에 표시해 다른 내비게이션 콜백이나 수동 다시 넣기가
@@ -337,6 +386,7 @@ struct ExternalAIBrowserSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("취소") {
                         refillTask?.cancel()
+                        cancelWebtoonWait()
                         onDismiss?()
                         dismiss()
                     }
@@ -352,7 +402,7 @@ struct ExternalAIBrowserSheet: View {
                     }
                 }
                 ToolbarItemGroup(placement: .confirmationAction) {
-                    if !bridge.latestAnswer.isEmpty, !hasImported {
+                    if (!bridge.latestAnswer.isEmpty || bridge.isImageReady), !hasImported {
                         Button {
                             importAnswer(bridge.latestAnswer)
                         } label: {
@@ -394,12 +444,15 @@ struct ExternalAIBrowserSheet: View {
             .onDisappear {
                 refillTask?.cancel()
                 refillTask = nil
+                cancelWebtoonWait()
             }
             .onChange(of: bridge.isAnswerStable) { _, stable in
+                guard !expectsImage else { return }
                 guard stable, !bridge.latestAnswer.isEmpty, !hasImported else { return }
                 importAnswer(bridge.latestAnswer)
             }
             .onChange(of: bridge.isGenerating) { _, isGenerating in
+                if isGenerating { startWebtoonWaitIfNeeded() }
                 guard isGenerating, submittedAt == nil else { return }
                 hasSubmittedPrompt = true
                 markSubmitted()
@@ -417,8 +470,11 @@ struct ExternalAIBrowserSheet: View {
                 }
                 while !Task.isCancelled, !hasImported, detectedErrorMessage == nil {
                     elapsedSeconds = max(0, Int(Date().timeIntervalSince(submittedAt)))
-                    if elapsedSeconds >= Self.generationTimeoutSeconds {
-                        let message = "1분 59초 동안 답변이 없어서 중단했어요. 다시 시도해 주세요."
+                    if elapsedSeconds >= generationTimeoutSeconds {
+                        cancelWebtoonWait()
+                        let message = expectsImage
+                            ? "3분 동안 이미지 답변이 없어서 중단했어요. 다시 시도해 주세요."
+                            : "1분 59초 동안 답변이 없어서 중단했어요. 다시 시도해 주세요."
                         detectedErrorMessage = message
                         onError?(message)
                         dismiss()
@@ -492,14 +548,59 @@ struct ExternalAIBrowserSheet: View {
         }
     }
 
+    private func cancelWebtoonWait() {
+        runToken = UUID()
+        webtoonTask?.cancel()
+        webtoonTask = nil
+    }
+
+    /// 웹툰 요청은 글 답변이 아니라 이번 전송 뒤 첫 새 턴의 이미지를 기다린다. 이미지만 오고 글이 없어도 가져온다.
+    private func startWebtoonWaitIfNeeded() {
+        guard expectsImage, webtoonTask == nil, !hasImported else { return }
+        let token = runToken
+        webtoonTask = Task { @MainActor in
+            let result = await bridge.awaitWebtoonResult()
+            guard !Task.isCancelled, token == runToken, !hasImported else { return }
+            guard let result else {
+                // 오류·사용자 개입은 각 onChange가 안내한다. 그 외에는 응답이 끝내 오지 않은 경우다.
+                guard bridge.detectedError == nil, bridge.interactionReason == nil, detectedErrorMessage == nil else { return }
+                let message = "이미지 응답을 받지 못했어요. 다시 시도해 주세요."
+                detectedErrorMessage = message
+                onError?(message)
+                return
+            }
+            hasImported = true
+            let cleaned = Self.cleanedImportedAnswer(result.text, provider: provider)
+            if !cleaned.isEmpty { copyResultToClipboard(cleaned) }
+            dismiss()
+            onImport(cleaned, result.image)
+        }
+    }
+
     private func importAnswer(_ text: String) {
         guard !hasImported else { return }
+        if expectsImage {
+            // 수동으로 '지금 가져오기'를 눌러도 이번 요청의 새 턴 이미지가 있으면 함께 가져온다.
+            webtoonTask?.cancel()
+            webtoonTask = nil
+            let token = runToken
+            webtoonTask = Task { @MainActor in
+                let image = bridge.isImageReady ? await bridge.extractNewTurnImage() : nil
+                guard !Task.isCancelled, token == runToken, !hasImported else { return }
+                hasImported = true
+                let cleaned = Self.cleanedImportedAnswer(text, provider: provider)
+                if !cleaned.isEmpty { copyResultToClipboard(cleaned) }
+                dismiss()
+                onImport(cleaned, image)
+            }
+            return
+        }
         let cleanedText = Self.cleanedImportedAnswer(text, provider: provider)
         guard !cleanedText.isEmpty else { return }
         hasImported = true
-        UIPasteboard.general.string = cleanedText
+        copyResultToClipboard(cleanedText)
         dismiss()
-        onImport(cleanedText)
+        onImport(cleanedText, nil)
     }
 
     static func cleanedImportedAnswer(_ text: String, provider: ExternalAIProvider) -> String {
@@ -742,9 +843,15 @@ struct ExternalAIBrowserSheet: View {
     }
 
     private static let generationTimeoutSeconds = 119
+    /// 이미지 생성은 몇 분 걸릴 수 있어 웹툰 요청은 3분까지 기다린다.
+    private static let webtoonTimeoutSeconds = 180
+
+    private var generationTimeoutSeconds: Int {
+        expectsImage ? Self.webtoonTimeoutSeconds : Self.generationTimeoutSeconds
+    }
 
     private var remainingSeconds: Int {
-        max(0, Self.generationTimeoutSeconds - elapsedSeconds)
+        max(0, generationTimeoutSeconds - elapsedSeconds)
     }
 
     private var statusIcon: String {
@@ -1467,6 +1574,9 @@ final class ExternalAIBrowserBridge: ObservableObject {
     @Published fileprivate(set) var isGenerating = false
     @Published fileprivate(set) var isAnswerStable = false
     @Published fileprivate(set) var latestAnswer = ""
+    /// 전송 뒤 생긴 첫 새 어시스턴트 턴 안에 완성된(생성이 끝나고 몇 번 연속 같은) 이미지가 있다는 표지.
+    /// 이미지 도구는 글 없이 이미지만 낼 수 있으므로 `isAnswerStable`과 독립적으로 판단한다.
+    @Published fileprivate(set) var isImageReady = false
     /// 새 메인 프레임 문서가 커밋되거나 렌더러가 종료될 때만 증가한다. SwiftUI가 이 값을
     /// `.task(id:)`로 관찰해 로그인 리디렉션 이후에도 자동 채우기 시도를 다시 시작할 수 있게 한다.
     /// 같은 문서의 `didFinish`/실패 콜백은 이 값을 바꾸지 않는다.
@@ -1481,6 +1591,7 @@ final class ExternalAIBrowserBridge: ObservableObject {
     private var expectedAttachmentCount = 0
     fileprivate var diagnosticRunID: UUID?
     private var lastDiagnosticSnapshot: [String: Int] = [:]
+    private var lastProbes: [String: [String: Int]] = [:]
     /// 같은 입력 실패를 700ms마다 반복 기록하지 않도록 직전 실패 단계만 기억한다.
     /// `prompt_failed`는 관찰 스크립트가 거부한 경우, `bridge_failed`는 관찰 스크립트가 없거나 평가가 실패한 경우다.
     private var lastFillFailure: String?
@@ -1510,6 +1621,10 @@ final class ExternalAIBrowserBridge: ObservableObject {
         if event == "bridge_snapshot" {
             guard metrics != lastDiagnosticSnapshot else { return }
             lastDiagnosticSnapshot = metrics
+        }
+        if event == "image_probe" || event == "send_probe" {
+            guard metrics != lastProbes[event] else { return }
+            lastProbes[event] = metrics
         }
         AIBIDiagnosticsStore.shared.record(runID: diagnosticRunID, event: event, metrics: metrics)
     }
@@ -1556,6 +1671,7 @@ final class ExternalAIBrowserBridge: ObservableObject {
                 promptFillCount += 1
                 log("prompt_inserted", ["prompt_length": prompt.count, "attempt": promptFillCount])
                 isAnswerStable = false
+                isImageReady = false
                 latestAnswer = ""
             } else if result is NSNumber {
                 logFillFailure("prompt_failed")
@@ -1772,7 +1888,7 @@ final class ExternalAIBrowserBridge: ObservableObject {
                 }
                 guard !Task.isCancelled else { return false }
                 let attempted = try await webView.evaluateJavaScript(
-                    "window.__starManagerSendPrompt && window.__starManagerSendPrompt();"
+                    "window.__starManagerSendPrompt && window.__starManagerSendPrompt(\(attachmentsReady ? "true" : "false"));"
                 )
                 guard Self.boolean(from: attempted) else { return false }
                 hasAttemptedSubmission = true
@@ -1804,6 +1920,87 @@ final class ExternalAIBrowserBridge: ObservableObject {
         }
     }
 
+    /// 웹툰 이미지 한 장을 받을 때까지 기다린 결과. `text`는 비어 있을 수 있다(이미지 도구는 글 없이 이미지만 낼 수 있다).
+    struct WebtoonResult {
+        let text: String
+        let image: Data?
+    }
+
+    /// 긴 변 상한(픽셀)과 인코딩 바이트 상한. 페이지 쪽 추출과 앱 쪽 검증이 같은 값을 쓴다.
+    nonisolated static let webtoonMaxEdgePixels = 1350
+    nonisolated static let webtoonMaxImageBytes = 2_500_000
+    /// 이미지 생성은 몇 분 걸릴 수 있다. 호출한 뷰의 전체 제한(180초)보다 조금 짧게 둔다.
+    nonisolated static let webtoonWaitSeconds: TimeInterval = 175
+    /// 글 답변은 안정됐는데 이미지가 끝내 안 나올 때 글만 넘기기 전 기다리는 시간.
+    nonisolated private static let webtoonTextOnlyGraceSeconds: TimeInterval = 60
+
+    /// 이번 요청 전송 뒤 생긴 첫 새 어시스턴트 턴의 이미지를 기다린다. 글 답변이 안정되길 기다리지 않고
+    /// 이미지가 준비되면 바로 가져온다. 취소되거나 오류·사용자 개입이 감지되면 `nil`을 돌려주고
+    /// (호출한 뷰의 기존 오류/수동 전환 경로가 처리한다), 시간이 다 됐을 때 글만 있으면 이미지 없이 글을 돌려준다.
+    func awaitWebtoonResult() async -> WebtoonResult? {
+        let deadline = Date().addingTimeInterval(Self.webtoonWaitSeconds)
+        var textStableSince: Date?
+        var failedExtractions = 0
+        while !Task.isCancelled, Date() < deadline {
+            if let error = detectedError, !error.isEmpty { return nil }
+            if interactionReason != nil { return nil }
+            if isImageReady {
+                if let data = await extractNewTurnImage() {
+                    log("image_extracted", ["total_bytes": data.count])
+                    return WebtoonResult(text: latestAnswer, image: data)
+                }
+                failedExtractions += 1
+                log("image_extract_failed", ["attempt": failedExtractions])
+                if failedExtractions >= 3 {
+                    guard !Task.isCancelled else { return nil }
+                    return WebtoonResult(text: latestAnswer, image: nil)
+                }
+            }
+            if isAnswerStable {
+                let since = textStableSince ?? Date()
+                textStableSince = since
+                if !isImageReady, Date().timeIntervalSince(since) >= Self.webtoonTextOnlyGraceSeconds {
+                    return WebtoonResult(text: latestAnswer, image: nil)
+                }
+            } else {
+                textStableSince = nil
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        guard !Task.isCancelled else { return nil }
+        return latestAnswer.isEmpty ? nil : WebtoonResult(text: latestAnswer, image: nil)
+    }
+
+    /// 브라우저가 이미 화면에 표시한 새 턴의 이미지를 같은 페이지 안에서 크기·용량을 줄여 읽는다.
+    /// 쿠키나 인증 정보를 읽지 않고, 별도 API도 부르지 않는다.
+    func extractNewTurnImage() async -> Data? {
+        guard !Task.isCancelled, let webView else { return nil }
+        do {
+            let result = try await webView.callAsyncJavaScript(
+                "return window.__starManagerExtractImage ? await window.__starManagerExtractImage(maxEdge, maxBytes) : null;",
+                arguments: ["maxEdge": Self.webtoonMaxEdgePixels, "maxBytes": Self.webtoonMaxImageBytes],
+                in: nil,
+                contentWorld: .page
+            )
+            guard !Task.isCancelled,
+                  let dataURL = result as? String,
+                  dataURL.hasPrefix("data:image/jpeg;base64,"),
+                  let commaIndex = dataURL.firstIndex(of: ",") else { return nil }
+            let base64 = dataURL[dataURL.index(after: commaIndex)...]
+            guard base64.utf8.count <= Self.webtoonMaxImageBytes * 2,
+                  let data = Data(base64Encoded: String(base64)),
+                  data.count <= Self.webtoonMaxImageBytes,
+                  let pixels = UIImage(data: data)?.cgImage else { return nil }
+            // `UIImage.size`는 포인트 단위라 실제 픽셀과 다를 수 있으므로 CGImage 픽셀로 검증한다.
+            let longEdge = max(pixels.width, pixels.height)
+            let shortEdge = min(pixels.width, pixels.height)
+            guard shortEdge >= 256, longEdge <= Self.webtoonMaxEdgePixels + 8 else { return nil }
+            return data
+        } catch {
+            return nil
+        }
+    }
+
     private static func boolean(from value: Any?) -> Bool {
         if let number = value as? NSNumber { return number.boolValue }
         return (value as? Bool) ?? false
@@ -1816,6 +2013,7 @@ final class ExternalAIBrowserBridge: ObservableObject {
         isPageReady = false
         isGenerating = false
         isAnswerStable = false
+        isImageReady = false
         latestAnswer = ""
         detectedError = nil
         lastFillFailure = nil
@@ -1898,8 +2096,11 @@ final class ExternalAIBrowserBridge: ObservableObject {
         }
     }
 
-    fileprivate func receive(text: String, stable: Bool, generating: Bool, interaction: String = "none", error: String = "") {
+    fileprivate func receive(text: String, stable: Bool, generating: Bool, imageReady: Bool = false, interaction: String = "none", error: String = "") {
         if generating && !isGenerating { log("generation_started") }
+        let nextImageReady = imageReady && !generating && error.isEmpty
+        if nextImageReady && !isImageReady { log("image_ready") }
+        isImageReady = nextImageReady
         if stable && !text.isEmpty && !isAnswerStable { log("generation_completed", ["response_length": text.count]) }
         if !error.isEmpty && detectedError == nil { log("generation_failed") }
         isGenerating = generating
@@ -2110,9 +2311,10 @@ private struct ExternalAIWebView: UIViewRepresentable {
             let text = (body["text"] as? String) ?? ""
             let stable = (body["stable"] as? Bool) ?? false
             let generating = (body["generating"] as? Bool) ?? false
+            let imageReady = (body["imageReady"] as? Bool) ?? false
             let interaction = (body["interaction"] as? String) ?? "none"
             let error = (body["error"] as? String) ?? ""
-            bridge.receive(text: text, stable: stable, generating: generating, interaction: interaction, error: error)
+            bridge.receive(text: text, stable: stable, generating: generating, imageReady: imageReady, interaction: interaction, error: error)
         }
     }
 }
@@ -2130,6 +2332,32 @@ private extension ExternalAIProvider {
 
 /// 제공사별 DOM 구조가 바뀌어도 최대한 버티도록 여러 선택자를 순서대로 시도하는 주입/감시 스크립트.
 private enum ExternalAIBrowserScripts {
+    private static let aibiGateJS = """
+    // AIBI_GATE_BEGIN
+    function aibiGate(s) {
+      if (s.cancelled || s.stale || s.error || s.challenge || s.loginRequired) {
+        return "block";
+      }
+      if (s.ambiguous || s.attachmentsReady === false) {
+        return "wait";
+      }
+      if (s.phase === "send") {
+        if (s.ready === true && !s.attempted && !s.generating) {
+          return "send";
+        }
+        return "wait";
+      }
+      if (s.phase === "result") {
+        if (s.fresh === true && s.stable === true && !s.generating && !s.applied) {
+          return "accept";
+        }
+        return "wait";
+      }
+      return "block";
+    }
+    // AIBI_GATE_END
+    """
+
     static let uploadDiagnostics = """
     (() => {
       if (location.hostname !== 'chatgpt.com') return;
@@ -2476,6 +2704,7 @@ private enum ExternalAIBrowserScripts {
         (function() {
           if (window.__starManagerInstalled) { return; }
           window.__starManagerInstalled = true;
+        \(aibiGateJS)
 
           const inputSelectors = \(jsArray(config.input));
           const assistantSelectors = \(jsArray(config.assistant));
@@ -2488,6 +2717,7 @@ private enum ExternalAIBrowserScripts {
           // Gemini 고유의 send-button 클래스 예외를 Gemini 에만 적용하기 위한 별도 게이트다.
           const allowsAncestorSendSearch = \(provider == .gemini || provider == .claude ? "true" : "false");
           const isGeminiProvider = \(provider == .gemini ? "true" : "false");
+          const allowsDetachedTurnImage = \(provider == .openAI ? "true" : "false");
           // ChatGPT 는 form 없는 DIV role=textbox 작성창을 쓰고, 고정 3단계 조상은 첨부 미리보기를
           // 담기에 너무 좁다. ChatGPT 에만 의미 기반 조상 해석을 켠다(공식 페이지 실측 근거 문서 참고).
           const usesSemanticComposerRoot = \(provider == .openAI ? "true" : "false");
@@ -2995,7 +3225,7 @@ private enum ExternalAIBrowserScripts {
             return found.length;
           }
 
-          window.__starManagerSendPrompt = function() {
+          window.__starManagerSendPrompt = function(attachmentsReady) {
             // The same DOM button may become Stop after the first click. Never click it
             // again while waiting for proof, and never turn a consumed image request into text-only.
             if (window.__starManagerSubmitDispatched) return true;
@@ -3029,6 +3259,20 @@ private enum ExternalAIBrowserScripts {
               if (sendReadiness.samples < geminiSendStableSamples || now - sendReadiness.since < geminiSendStableMs) return false;
               stableSamples = sendReadiness.samples;
             }
+            const sendInteraction = detectInteraction();
+            const sendDecision = aibiGate({
+              phase: 'send',
+              stale: !input.isConnected || !button.isConnected,
+              error: !!detectError(),
+              challenge: sendInteraction === 'captcha',
+              loginRequired: sendInteraction === 'login',
+              ambiguous: sendCandidateCountInScope() > 1,
+              attachmentsReady: attachmentsReady !== false,
+              ready: !!(input && button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && current && current === normalize(window.__starManagerLastFilled || '') && rect.width > 0 && rect.height > 0),
+              attempted: !!window.__starManagerSubmitDispatched,
+              generating: generationSeen()
+            });
+            if (sendDecision !== 'send') return false;
 
             window.__starManagerSubmitAttempts = (window.__starManagerSubmitAttempts || 0) + 1;
             const attempt = window.__starManagerSubmitAttempts;
@@ -3037,6 +3281,10 @@ private enum ExternalAIBrowserScripts {
               window.__starManagerBaselineCapturedForSubmit = true;
             }
             window.__starManagerSubmitDispatched = true;
+            // 어느 선택자 순번으로 눌렀는지 숫자만 남긴다(0: 일치 없음).
+            window.__starManagerClickedSelector = sendSelectors.findIndex(function(selector) {
+              try { return button.matches(selector); } catch (e) { return false; }
+            }) + 1;
             input.focus();
             button.focus();
             button.click();
@@ -3114,9 +3362,107 @@ private enum ExternalAIBrowserScripts {
               : '';
             lastText = '';
             stableTicks = 0;
+            imageSig = '';
+            imageTicks = 0;
+            baselineImageSources = new Set(Array.from(document.querySelectorAll('img'))
+              .map(function(img) { return img.currentSrc || img.src || ''; }));
           };
           let lastText = '';
           let stableTicks = 0;
+
+          // 웹툰 이미지는 전송 직전 기준(baselineCount) 바로 다음 어시스턴트 턴, 곧 이번 전송 뒤 생긴
+          // 첫 새 턴에만 묶는다. 이전 대화의 이미지나 사용자 메시지의 이미지는 보지 않는다.
+          let imageSig = '';
+          let imageTicks = 0;
+          let baselineImageSources = new Set();
+          function boundTurn() {
+            const list = queryAll(assistantSelectors);
+            return list.length > baselineCount ? list[baselineCount] : null;
+          }
+          function largestImage(images) {
+            let best = null;
+            let bestArea = 0;
+            for (const img of images) {
+              if (!img.complete) continue;
+              const w = img.naturalWidth || 0;
+              const h = img.naturalHeight || 0;
+              if (w < 256 || h < 256) continue;
+              const alt = (img.getAttribute('alt') || '').toLowerCase();
+              if (alt.indexOf('avatar') >= 0 || alt.indexOf('profile') >= 0) continue;
+              const src = img.currentSrc || img.src || '';
+              if (!src || src.indexOf('data:image/svg') === 0) continue;
+              if (w * h > bestArea) { best = img; bestArea = w * h; }
+            }
+            return best;
+          }
+          function turnImage(turn) {
+            return turn ? largestImage(Array.from(turn.querySelectorAll('img'))) : null;
+          }
+          // ChatGPT 는 생성 이미지를 답변 글 요소 안이 아니라 같은 턴의 바깥 가지에 붙인다(글 없이 이미지만 올 수도 있다).
+          // 이번 전송 전에는 없었고, 마지막 사용자 메시지 뒤에 있으며, 작성창·사용자 메시지·탐색 영역 밖인 본문 이미지만 고른다.
+          function newTurnImage() {
+            const inTurn = turnImage(boundTurn());
+            if (inTurn) return inTurn;
+            if (!allowsDetachedTurnImage || !window.__starManagerSubmitDispatched) return null;
+            const main = document.querySelector('main');
+            if (!main) return null;
+            const userSelector = '[data-message-author-role="user"], [data-user-message-bubble]';
+            const users = main.querySelectorAll(userSelector);
+            const lastUser = users.length ? users[users.length - 1] : null;
+            const composer = composerScope();
+            return largestImage(Array.from(main.querySelectorAll('img')).filter(function(img) {
+              if (baselineImageSources.has(img.currentSrc || img.src || '')) return false;
+              if (img.closest(userSelector + ', nav, aside, form, [role="dialog"]')) return false;
+              if (composer && composer.contains(img)) return false;
+              return !lastUser || !!(lastUser.compareDocumentPosition(img) & Node.DOCUMENT_POSITION_FOLLOWING);
+            }));
+          }
+          // 화면에 이미 표시된 이미지를 캔버스에 다시 그려 긴 변과 바이트를 제한한 JPEG data URL로 돌려준다.
+          async function encodeBounded(source, w, h, maxEdge, maxBytes) {
+            let scale = Math.min(1, maxEdge / Math.max(w, h));
+            for (let round = 0; round < 6; round++) {
+              const cw = Math.max(1, Math.round(w * scale));
+              const ch = Math.max(1, Math.round(h * scale));
+              const canvas = document.createElement('canvas');
+              canvas.width = cw;
+              canvas.height = ch;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return null;
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, cw, ch);
+              ctx.drawImage(source, 0, 0, cw, ch);
+              for (const quality of [0.9, 0.8, 0.7, 0.6]) {
+                const url = canvas.toDataURL('image/jpeg', quality);
+                if (url && url.indexOf('data:image/jpeg') === 0 && (url.length * 3) / 4 <= maxBytes) return url;
+              }
+              scale *= 0.85;
+            }
+            return null;
+          }
+          window.__starManagerExtractImage = async function(maxEdge, maxBytes) {
+            const img = newTurnImage();
+            if (!img) return null;
+            try {
+              return await encodeBounded(img, img.naturalWidth, img.naturalHeight, maxEdge, maxBytes);
+            } catch (e) {}
+            // 다른 출처 이미지로 캔버스가 막히면, 브라우저가 이미 표시 중인 같은 주소를 페이지에서 한 번 더 읽는다.
+            const src = img.currentSrc || img.src || '';
+            if (src.indexOf('https:') !== 0 && src.indexOf('blob:') !== 0) return null;
+            try {
+              const resp = await fetch(src);
+              if (!resp.ok) return null;
+              const blob = await resp.blob();
+              if (blob.size > 20 * 1024 * 1024) return null;
+              const bitmap = await createImageBitmap(blob);
+              try {
+                return await encodeBounded(bitmap, bitmap.width, bitmap.height, maxEdge, maxBytes);
+              } finally {
+                if (bitmap.close) bitmap.close();
+              }
+            } catch (e) {
+              return null;
+            }
+          };
 
           // __starManagerSendPrompt 와 같은 공백 정규화로, 넣은 문구가 작성창에 그대로 있는지만 0/1로 보고한다.
           // prompt_length 는 textContent 기준이라 insertHTML 의 <br> 줄바꿈을 세지 않는다. 문구 자체는 보내지 않는다.
@@ -3140,7 +3486,50 @@ private enum ExternalAIBrowserScripts {
             return promptMatchesLastFilled(editor) ? 1 : 2;
           };
 
+          // 전송 뒤 이미지가 DOM 어디에 붙는지 개수와 여부만 기록한다(주소·문구·속성 값은 보내지 않는다).
+          function postImageProbe() {
+            if (!window.__starManagerSubmitDispatched) return;
+            const large = Array.from(document.querySelectorAll('img')).filter(function(i) { return i.complete && i.naturalWidth >= 256 && i.naturalHeight >= 256; });
+            const turn = boundTurn();
+            const image = newTurnImage();
+            let depth = 21;
+            if (turn && image) {
+              let node = turn;
+              for (let level = 0; node && level <= 20; level++, node = node.parentElement) {
+                if (node.contains(image)) { depth = level; break; }
+              }
+            }
+            window.webkit.messageHandlers.starManagerBridge.postMessage({diagnosticEvent: 'image_probe', metrics: {
+              assistant_turns: queryAll(assistantSelectors).length, large_images: large.length,
+              turn_large_images: turn ? large.filter(function(i) { return turn.contains(i); }).length : 0,
+              image_source: image ? (turn && turn.contains(image) ? 1 : 2) : 0,
+              image_depth: depth,
+              image_long_edge: image ? Math.max(image.naturalWidth, image.naturalHeight) : 0,
+              generation_active: isGeneratingNow() ? 1 : 0
+            }});
+          }
+
+          // 전송 뒤 응답 시작을 확인하지 못할 때 원인을 가르는 개수 기록(문구·주소·속성 값은 보내지 않는다).
+          function postSendProbe() {
+            if (!window.__starManagerSubmitDispatched) return;
+            const editors = [];
+            for (const selector of inputSelectors) {
+              try { for (const el of document.querySelectorAll(selector)) { if (!editors.includes(el)) editors.push(el); } } catch (e) {}
+            }
+            const path = window.location.pathname;
+            window.webkit.messageHandlers.starManagerBridge.postMessage({diagnosticEvent: 'send_probe', metrics: {
+              clicked_selector: window.__starManagerClickedSelector || 0,
+              editor_total: editors.length, editor_visible: editors.filter(isEditorVisible).length,
+              inert_count: document.querySelectorAll('[inert]').length,
+              assistant_turns: queryAll(assistantSelectors).length,
+              route_kind: path === '/' ? 1 : path === '/new' ? 2 : path.indexOf('/chat') === 0 || path.indexOf('/c/') === 0 ? 3 : 4,
+              generation_active: isGeneratingNow() ? 1 : 0
+            }});
+          }
+
           setInterval(function() {
+            postSendProbe();
+            postImageProbe();
             const editor = queryEditor();
             const scope = composerScope();
             const send = sendButton();
@@ -3174,10 +3563,28 @@ private enum ExternalAIBrowserScripts {
               return;
             }
 
+            // 이미지 전용 답변(글 없음)도 있으므로 이미지는 글과 별개로, 생성이 끝난 뒤 같은 이미지가
+            // 약 2.1초(0.7초 주기 x 3회) 이어질 때만 준비된 것으로 본다. 점진 미리보기는 생성 중이라 제외된다.
+            const turnImg = newTurnImage();
+            const sig = turnImg ? ((turnImg.currentSrc || turnImg.src) + '|' + turnImg.naturalWidth + 'x' + turnImg.naturalHeight) : '';
+            if (sig && sig === imageSig && !generating) { imageTicks += 1; } else { imageTicks = 0; }
+            imageSig = sig;
+            const imageReady = aibiGate({
+              phase: 'result',
+              fresh: !!turnImg,
+              stable: imageTicks >= 3,
+              generating: generating,
+              applied: false,
+              error: !!errorText,
+              challenge: interaction === 'captcha',
+              loginRequired: interaction === 'login'
+            }) === 'accept';
+
             if (items.length === 0) {
               window.webkit.messageHandlers.starManagerBridge.postMessage({
                 text: '',
                 stable: false,
+                imageReady: imageReady,
                 generating: generating,
                 interaction: interaction,
                 error: ''
@@ -3193,6 +3600,7 @@ private enum ExternalAIBrowserScripts {
               window.webkit.messageHandlers.starManagerBridge.postMessage({
                 text: '',
                 stable: false,
+                imageReady: imageReady,
                 generating: generating,
                 interaction: interaction,
                 error: ''
@@ -3207,10 +3615,21 @@ private enum ExternalAIBrowserScripts {
             lastText = text;
             // 스트리밍 중 잠깐 멈춘 순간을 완성으로 착각하지 않도록, 변화 없는 상태가
             // 약 1.4초(0.7초 주기 x 2회) 이어지고 생성이 끝났을 때 안정된 답변으로 판단한다.
-            const stable = stableTicks >= 2 && text.length > 0 && !generating;
+            const rawStable = stableTicks >= 2 && text.length > 0 && !generating;
+            const stable = aibiGate({
+              phase: 'result',
+              fresh: hasNewAnswer,
+              stable: rawStable,
+              generating: generating,
+              applied: false,
+              error: !!errorText,
+              challenge: interaction === 'captcha',
+              loginRequired: interaction === 'login'
+            }) === 'accept';
             window.webkit.messageHandlers.starManagerBridge.postMessage({
               text: text,
               stable: stable,
+              imageReady: imageReady,
               generating: generating,
               interaction: interaction,
               error: ''
@@ -3779,7 +4198,8 @@ private enum ExternalAIBrowserScripts {
                     "button[aria-label*='전송']",
                     "button[aria-label*='보내기']",
                     "button:has(svg[data-icon='paper-plane'])",
-                    "fieldset button[type='button']:not([disabled])",
+                    // 작성창의 아무 버튼(+ 메뉴·모델 선택)을 고르는 선택자는 두지 않는다. 보내기 버튼이 늦게
+                    // 그려지면 메뉴를 눌러 대화상자가 열리고 전송이 안 된다(2027-01-01 실기기 확인).
                     "button[type='submit']"
                 ],
                 authenticated: [

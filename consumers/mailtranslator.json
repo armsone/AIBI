@@ -4,7 +4,7 @@
   "repositories": [
     {
       "id": "mailtranslator-macos",
-      "root": "../HTT-MacOS",
+      "root": "../HanTool",
       "lockFile": ".aibi-lock.json",
       "verification": "./build.sh",
       "files": [

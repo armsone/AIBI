@@ -52,6 +52,72 @@ AI 제공자의 DOM과 출력 방식은 계약이 아닙니다. 변화는 예외
    - 초기화 후에는 `LOAD_NO_CACHE`로 1회 공식 루트 URL을 다시 로드합니다.
    - 쿠키 명칭 및 값은 메모리에서만 파싱하고 일체 저장·로깅하지 않으며, 고정 코드 단계(`auth_loop_detected`, `auth_recovery_started`, `auth_recovery_completed`, `auth_recovery_failed`)와 정수 지표만 개인정보 보호 진단 저장소에 남깁니다.
 
+## 공통 게이트(`aibiGate`) 통합 점검 (0.6.0)
+
+### 범위
+
+원본은 `packages/runtime/aibi-gate.js`이며, 전송(`send`)과 결과(`result`) 상태를 받아 `send`·`accept`·`wait`·`block`을 돌려주는 판정 함수입니다. 상태 수집, 취소, 작업 세대, 결과 안정화, 결과 검증, 1회 반영은 host가 책임집니다.
+
+통합 경로는 5개이며, 각각 `AIBI_GATE_BEGIN`/`END` 사이에 원본과 같은 사본을 두고 운영 코드에서 `send`와 `result`를 모두 호출해야 합니다.
+
+- `packages/runtime/aibi-browser-runtime.js`
+- `../HanTool/Resources/aibi-browser-runtime.js`
+- `../HanTool/BrowserModule/Sources/AssistantWebSession.swift`
+- `../Stargram/iManagerAI/Features/Composer/ExternalAIBrowserView.swift`
+- `../Stargram-Android/app/src/main/java/com/armsone/imanagerai/ui/externalai/ExternalAIScripts.kt`
+
+### 사용법
+
+```sh
+node tests/gate.test.js                              # 판정 함수
+node tests/gate-integration.test.js --portable       # AIBI portable runtime만
+node tests/gate-integration.test.js                  # 5개 경로
+node tests/gate-integration.test.js --installed-mac  # 5개 경로 + 설치된 HanTool.app
+```
+
+- 전체 모드는 `../HanTool`, `../Stargram`, `../Stargram-Android` checkout이 필요합니다.
+- `../Stargram/StargramQA/Tests/StargramQATests.swift`에 `testAIBIGateOffline`이 있으면 그 안의 사본도 원본과 비교합니다. 없으면 `SKIP`이며 통과 증거가 아닙니다.
+- Swift·Kotlin은 게이트를 호출하는 내장 script 문자열이 게이트 상수를 호출보다 먼저 보간하는지 확인합니다.
+- HanTool `Resources` runtime은 가짜 composer에서 실행해 JS 참조 오류를 확인합니다.
+- `--installed-mac`은 `/Applications/HanTool.app/Contents/Resources`의 `aibi-browser-runtime.js`와 `aibi-providers.json`이 `../HanTool/Resources`와 바이트 단위로 같은지 비교하고, 설치된 runtime을 같은 가짜 DOM에서 실행합니다.
+
+### 사본 동기화 (`tools/gate_sync.py`)
+
+```sh
+python3 tools/gate_sync.py                                     # 점검(기본값, --check와 같음). 쓰지 않음
+python3 tools/gate_sync.py --apply --from-sha256 <이전 해시>   # OUTDATED 사본만 원본으로 교체
+python3 -B -m unittest discover -s tests -p test_gate_sync.py  # 임시 합성 문자열로 도구 자체 검사
+```
+
+- 대상은 코드에 고정되어 있고 CLI로 경로를 받지 않습니다. 위 통합 경로 5개에 더해 `profiles/imanager/distribution/ios/ExternalAIBrowserView.swift`, `profiles/imanager/distribution/android/ExternalAIScripts.kt`, `profiles/mailtranslator/distribution/macos/aibi-browser-runtime.js`, 선택 대상인 `../Stargram/StargramQA/Tests/StargramQATests.swift`를 봅니다.
+- 선택 대상은 파일이 없거나 게이트를 전혀 언급하지 않을 때만 `SKIP`입니다. 이 파일은 직접 호출 대신 `objectForKeyedSubscript("aibiGate")` 조회도 인정합니다.
+- 해시는 marker 사이 블록에서 줄바꿈 형식, 줄 끝 공백, 앞뒤 빈 줄, 공통 들여쓰기를 정규화한 SHA-256입니다. 점검 출력의 `sha256=` 값을 사용하며, `OUTDATED` 블록의 내용을 먼저 확인합니다.
+- 종료 코드 `0`은 모두 통과, `1`은 대상 오류·불일치 또는 적용 거부, `2`는 인자 또는 원본 파일 오류입니다.
+- 대상 하나라도 파일 누락(선택 대상 제외), marker 누락·중복·비단독 행, 함수 정의가 marker 안 정확히 1개가 아님, marker 밖 호출 없음, symlink·hardlink이거나 이전 해시가 아닌 불일치이면 아무것도 쓰지 않습니다.
+- marker 행은 그대로 두고 그 사이 줄만 바꾸며, 들여쓰기, LF/CRLF, 파일 모드를 유지합니다. 교체 직전에 파일 전체 바이트를 다시 비교합니다.
+- 여러 파일의 교체는 하나의 transaction이 아닙니다. 교체 도중 실패하면 `UPDATED`로 표시된 파일만 바뀐 상태이므로 다시 점검합니다.
+- 주석 제거와 호출 확인은 source 텍스트 검사입니다. 동작·보간 순서·`send`/`result` 호출 확인은 `tests/gate-integration.test.js`로 합니다.
+
+### 한계
+
+- 합성 불리언과 가짜 DOM만 사용합니다. 실제 제공사 화면, 로그인, 전송, 결과 추출, 기기 동작을 증명하지 않습니다.
+- Swift·Kotlin 검사는 source 텍스트 검사입니다. 컴파일하거나 문자열 확장 후의 JavaScript를 실행하지 않습니다.
+- `send`·`result` 호출이 있다는 것만으로 차단이 보장되지 않습니다. 넘기지 않거나 고정값으로 넘긴 입력은 게이트가 판단할 수 없습니다.
+- HanTool runtime의 전송 직전 호출은 로그인·보안 확인·staged 첨부 batch를 다시 읽지 않습니다(source 확인). 따라서 HanTool runtime에는 이 세 검사를 실행하지 않으며, native host의 처리도 이 점검의 범위 밖입니다.
+- `--installed-mac`은 위 두 파일만 봅니다. 설치 앱의 native 코드가 현재 source와 같은지, 앱이 실제로 동작하는지는 확인하지 않습니다.
+
+### 전파 전에 필요한 host별 증거
+
+distribution snapshot, lock 파일, 설치 skill에 반영하기 전에 host마다 다음을 남깁니다.
+
+1. 해당 host의 현재 원본에 대한 점검 결과. `SKIP`과 미실행 항목은 그대로 적습니다.
+2. host 자체 빌드와 자동 검사 결과. native 문자열 확장 후의 JavaScript가 설치되는지 포함합니다.
+3. 게이트가 읽지 않는 입력(취소, 작업 세대, 로그인·보안 확인, 첨부 수, 1회 반영)을 host가 처리하는 source 위치.
+4. 설치 앱 또는 실제 기기에서 합성 입력으로 확인한 전송·결과 반영. 하지 않았으면 미확인으로 적습니다.
+5. 앱 버전, AIBI 버전, 날짜, 검증 수준을 `verification/`에 기록합니다.
+
+한 host의 통과를 다른 host의 증거로 쓰지 않습니다. 증거가 확인된 host 원본만 snapshot으로 복사하며, snapshot으로 더 새로운 host 코드를 덮어쓰지 않습니다.
+
 ## 2026-11-10: HTT에서 관찰한 ChatGPT·Perplexity 입력·본문 변화
 
 재사용 가능한 관찰 기록이며 host 제품 계약이 아닙니다.

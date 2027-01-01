@@ -237,11 +237,14 @@ class MediaContractTests(unittest.TestCase):
     def test_imanager_ios_gemini_hydration_replaced_prompt_refills_before_any_send(self):
         runtime = (ROOT / "profiles/imanager/distribution/ios/ExternalAIBrowserView.swift").read_text()
         fill = runtime.split("window.__starManagerFillPrompt = function(text, force) {", 1)[1].split(
-            "window.__starManagerSendPrompt = function()", 1
+            "window.__starManagerSendPrompt = function(attachmentsReady)", 1
         )[0]
-        send = runtime.split("window.__starManagerSendPrompt = function()", 1)[1].split(
+        send = runtime.split("window.__starManagerSendPrompt = function(attachmentsReady)", 1)[1].split(
             "window.__starManagerDidSubmit", 1
         )[0]
+        # The submission gate runs after the text check and must say "send" before dispatch.
+        self.assertLess(send.index("if (!current ||"), send.index("const sendDecision = aibiGate({"))
+        self.assertLess(send.index("if (sendDecision !== 'send') return false;"), send.index("window.__starManagerSubmitDispatched = true;"))
         # Never fill after a click; the send gate (normalized full match) is unchanged.
         first = [line.strip() for line in fill.splitlines() if line.strip() and not line.strip().startswith("//")][0]
         self.assertEqual(first, "if (window.__starManagerSubmitDispatched || generationSeen()) return false;")
@@ -311,9 +314,25 @@ class MediaContractTests(unittest.TestCase):
         self.assertIn("Date().addingTimeInterval(15)", waiting)
         self.assertIn(f"Task.sleep(nanoseconds: {gate['pollIntervalMs']}_000_000)", waiting)
 
-        send = runtime.split("window.__starManagerSendPrompt = function()", 1)[1].split(
+        send = runtime.split("window.__starManagerSendPrompt = function(attachmentsReady)", 1)[1].split(
             "window.__starManagerDidSubmit", 1
         )[0]
+        # Native path: unconfirmed attachments block before evaluation; the confirmed flag is the JS argument.
+        submit = runtime.split("func submitPrompt() async -> Bool {", 1)[1].split("window.__starManagerDidSubmit", 1)[0]
+        confirmed = "let attachmentsReady = expectedAttachmentCount == 0 ? true : await isAttachmentCountConfirmed(expectedAttachmentCount)"
+        blocked = "guard attachmentsReady else {"
+        argument = r'"window.__starManagerSendPrompt && window.__starManagerSendPrompt(\(attachmentsReady ? "true" : "false"));"'
+        self.assertLess(submit.index(confirmed), submit.index(blocked))
+        self.assertLess(submit.index(blocked), submit.index(argument))
+        self.assertIn("return false", submit.split(blocked, 1)[1].split("}", 1)[0])
+        # JS path: the argument reaches the gate, which waits on false; only "send" may click.
+        decision = send.split("const sendDecision = aibiGate({", 1)[1].split("});", 1)[0]
+        self.assertIn("phase: 'send',", decision)
+        self.assertIn("attachmentsReady: attachmentsReady !== false,", decision)
+        gate_js = runtime.split("// AIBI_GATE_BEGIN", 1)[1].split("// AIBI_GATE_END", 1)[0]
+        self.assertRegex(gate_js, r's\.attachmentsReady === false\) \{\s*return "wait";')
+        self.assertLess(send.index("const sendDecision = aibiGate({"), send.index("if (sendDecision !== 'send') return false;"))
+        self.assertLess(send.index("if (sendDecision !== 'send') return false;"), send.index("button.click();"))
         # Every evaluation first drops the previous readiness, so any failed check or change restarts the count.
         self.assertLess(send.index("if (window.__starManagerSubmitDispatched) return true;"), send.index("sendReadiness = null;"))
         self.assertLess(send.index("sendReadiness = null;"), send.index("if (generationSeen()) return false;"))
@@ -333,7 +352,7 @@ class MediaContractTests(unittest.TestCase):
         self.assertIn("return isGeminiProvider ? stableSamples : true;", send)
         # A real fill restarts stability before mutating the editor; nothing refills after a click.
         fill = runtime.split("window.__starManagerFillPrompt = function(text, force) {", 1)[1].split(
-            "window.__starManagerSendPrompt = function()", 1
+            "window.__starManagerSendPrompt = function(attachmentsReady)", 1
         )[0]
         self.assertLess(fill.index("if (window.__starManagerSubmitDispatched || generationSeen()) return false;"), fill.index("sendReadiness = null;"))
         # Generation seen once on this document (maybe the user's own send) suppresses refill and click

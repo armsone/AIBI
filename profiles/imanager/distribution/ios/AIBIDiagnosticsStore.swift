@@ -5,7 +5,7 @@ import Combine
 @MainActor
 final class AIBIDiagnosticsStore: ObservableObject {
     static let shared = AIBIDiagnosticsStore()
-    static let adapterVersion = "aibi-stargram-0.5.5"
+    static let adapterVersion = "aibi-stargram-0.5.8"
 
     @Published private(set) var currentRunID: UUID?
     @Published private(set) var exportURL: URL?
@@ -32,6 +32,9 @@ final class AIBIDiagnosticsStore: ObservableObject {
     // Authored here only; persisted explanations are always replaced with these constants.
     private static let codeDescriptions: [String: [String: String]] = [
         "request_kind": ["1": "file", "2": "conversation"],
+        "route_kind": ["1": "root", "2": "new conversation page", "3": "conversation page", "4": "other page"],
+        "clicked_selector": ["0": "No listed selector matched", "1...20": "1-based position of the provider send selector that matched the clicked button"],
+        "image_source": ["0": "No new-turn image", "1": "Inside the answer element", "2": "Outside the answer element, after the last user message"],
         "request_id": ["1...1000": "Page-local sequential request number starting at 1; not an account or file identifier"],
         "request_has_messages": ["0": "No messages array observed in request JSON", "1": "A messages array exists in request JSON; its content is not recorded"],
         "failure_kind": ["1": "AbortError (browser_load_failed: navigation cancelled)", "2": "TypeError (request_failed error name, or bridge_failed page JavaScript exception)", "3": "other", "4": "bridge_failed: observer helper missing or unsupported result"],
@@ -66,7 +69,8 @@ final class AIBIDiagnosticsStore: ObservableObject {
         "response_rejected", "result_applied", "manual_takeover", "run_cancelled", "run_failed",
         "run_completed", "bridge_snapshot", "event_limit_reached",
         "request_started", "request_response", "request_failed",
-        "composer_reset", "navigation_started", "navigation_committed", "auth_probe_controls"
+        "composer_reset", "navigation_started", "navigation_committed", "auth_probe_controls",
+        "image_ready", "image_probe", "send_probe", "image_extracted", "image_extract_failed"
     ]
     private static let metricLimits: [String: ClosedRange<Int>] = [
         "expected_count": 0...100, "prepared_count": 0...100, "attached_count": 0...100,
@@ -81,6 +85,10 @@ final class AIBIDiagnosticsStore: ObservableObject {
         "request_kind": 1...2, "http_status": 0...599, "failure_kind": 1...4,
         "request_id": 1...1000, "request_has_messages": 0...1,
         "image_count": 0...100,
+        "clicked_selector": 0...20, "editor_total": 0...1000, "editor_visible": 0...1000, "inert_count": 0...1000,
+        "route_kind": 1...4,
+        "assistant_turns": 0...1000, "large_images": 0...1000, "turn_large_images": 0...1000,
+        "image_source": 0...2, "image_depth": 0...21, "image_long_edge": 0...100_000,
         "composer_ready": 0...1, "root_present": 0...1, "reset_tiles": 0...100, "reset_clicks": 0...100, "reset_error": 0...3,
         "sidebar_open_label_count": 0...100, "sidebar_toggle_label_count": 0...100, "sidebar_close_label_count": 0...100,
         "sidebar_testid_count": 0...100, "sidebar_pin_count": 0...100, "sidebar_controls_count": 0...100,

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.5.8",
-  "releasedAt": "2026-12-09",
+  "version": "0.6.0",
+  "releasedAt": "2027-01-01",
   "portableContract": "docs/portable-contract.md"
 }

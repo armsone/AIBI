@@ -13,6 +13,32 @@ object ExternalAIScripts {
 
     private val gson = Gson()
 
+    private val aibiGateScript = """
+        // AIBI_GATE_BEGIN
+        function aibiGate(s) {
+          if (s.cancelled || s.stale || s.error || s.challenge || s.loginRequired) {
+            return "block";
+          }
+          if (s.ambiguous || s.attachmentsReady === false) {
+            return "wait";
+          }
+          if (s.phase === "send") {
+            if (s.ready === true && !s.attempted && !s.generating) {
+              return "send";
+            }
+            return "wait";
+          }
+          if (s.phase === "result") {
+            if (s.fresh === true && s.stable === true && !s.generating && !s.applied) {
+              return "accept";
+            }
+            return "wait";
+          }
+          return "block";
+        }
+        // AIBI_GATE_END
+    """.trimIndent()
+
     /**
      * 입력창 조회용 공용 가시성 헬퍼. 숨겨진 복제본(hidden clone)을 건너뛰고
      * 연결됨 + 크기 + display/visibility/opacity(조상 포함) + aria-hidden/inert 조상이 없는 첫 요소만 반환한다.
@@ -213,7 +239,10 @@ object ExternalAIScripts {
                 }
                 return null;
             }
-            if(useSemanticRoot && input && !input.closest('form')) {
+            // 2027-01 실기기: ChatGPT 첨부 줄은 편집기·버튼 줄 밖의 [data-composer-body] 바로 아래에 있다.
+            var composerBody=useSemanticRoot&&input?input.closest('[data-composer-body]'):null;
+            if(composerBody && isSafeComposerRoot(composerBody)) composer=composerBody;
+            else if(useSemanticRoot && input && !input.closest('form')) {
                 var semanticRoot=semanticComposerRoot();
                 if(semanticRoot===false) composer=null;
                 else if(semanticRoot) composer=semanticRoot;
@@ -393,8 +422,13 @@ object ExternalAIScripts {
     /** Revalidates attachments and atomically reserves the single native dispatch. */
     fun claimNativeSubmissionScript(provider: DirectAIProvider, expectedCount: Int = 0): String = """
         (function(){window.__sm_expected_attachments=${expectedCount.coerceIn(0,20)};${submissionHelpers(provider)}
+        $aibiGateScript
         ${if (provider == DirectAIProvider.GEMINI) geminiClaimGate(providerSelectors(provider).generating) else ""}
-        var b=sendButton();if(!b)return JSON.stringify({found:false});
+        var b=sendButton();
+        var smGenerating=${providerSelectors(provider).generating}.some(function(selector){try{return Array.from(document.querySelectorAll(selector)).some(visible);}catch(_){return false;}});
+        var smExpected=window.__sm_expected_attachments||0;
+        var smAttachmentsReady=smExpected===0||attachmentCount()===smExpected;
+        if(aibiGate({phase:"send",cancelled:window.__sm_cancelled===true,attempted:window.__sm_submit_dispatched===true,generating:smGenerating,attachmentsReady:smAttachmentsReady,ready:!!b})!=="send")return JSON.stringify({found:false});
         var r=b.getBoundingClientRect();window.__sm_submit_dispatched=true;
         return JSON.stringify({found:true,x:(r.left+r.width/2)/innerWidth,y:(r.top+r.height/2)/innerHeight});})();
     """.trimIndent()
@@ -711,8 +745,13 @@ object ExternalAIScripts {
                     var input = null;
                     var selectorLimit = (!$requiresNestedFileAction || window.__sm_attachment_file_action_selected === true)
                         ? selectors.length : selectors.length - 1;
+                    // 카메라 전용(capture) 입력은 빼고, 여러 장을 받는 입력을 먼저 고른다.
                     for (var i = 0; i < selectorLimit && !input; i++) {
-                        try { input = document.querySelector(selectors[i]); } catch (_) {}
+                        try {
+                            var found = Array.from(document.querySelectorAll(selectors[i]))
+                                .filter(function(el) { return !el.hasAttribute('capture'); });
+                            input = found.filter(function(el) { return el.multiple; })[0] || found[0] || null;
+                        } catch (_) {}
                     }
                     if (!input) return JSON.stringify({ success: false, error: 'FILE_INPUT_NOT_FOUND' });
                     if (batch.expectedCount > 1 && !input.multiple) {
@@ -721,9 +760,11 @@ object ExternalAIScripts {
                     var transfer = new DataTransfer();
                     batch.files.forEach(function(file) { transfer.items.add(file); });
                     input.files = transfer.files;
+                    // 2027-01 실기기: ChatGPT 는 change 처리 중 입력을 비운다. FileList 는 라이브라서 이벤트 뒤에
+                    // 세면 0 이 되고, 올라간 사진을 실패로 보고 다시 첨부했다. 이벤트 전에 센다.
+                    var acceptedCount = input.files.length;
                     input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
                     input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-                    var acceptedCount = transfer.files.length;
                     window.__sm_attachment_batch = null;
                     return JSON.stringify({ success: acceptedCount === batch.expectedCount, acceptedCount: acceptedCount });
                 } catch (e) {
@@ -740,6 +781,84 @@ object ExternalAIScripts {
         var count=attachmentCount();
         return JSON.stringify({confirmed:!window.__sm_cancelled&&(!!composer||(allowAncestorSearch&&!!input&&!input.closest('form')&&validatedFallback))&&count===${expectedCount.coerceIn(0,20)},previewCount:count});})();
     """.trimIndent()
+
+    /**
+     * 새로 생성된 이미지 찾기. 2027-01 실기기 관측: ChatGPT 는 생성 이미지를 답변 글 노드 밖의
+     * `[data-response-body] #generated-image-gallery` 에 두고, 옛 턴 선택자(article 등)는 DOM 에 없다.
+     * 따라서 글 노드가 아니라 응답 영역 안에서 기준선에 없던 큰 이미지를 찾고, 사용자 말풍선·작성창은 제외한다.
+     */
+    private fun generatedImageHelpers(provider: DirectAIProvider): String {
+        val scope = when (provider) {
+            DirectAIProvider.GEMINI -> "model-response,[data-test-id='model-response']"
+            DirectAIProvider.OPEN_AI ->
+                "[data-response-body],#generated-image-gallery,[data-image-preview-tile],[data-turn-transcript],[data-testid*='conversation-turn'],[data-message-author-role='assistant'],div.agent-turn,article"
+            else -> "[data-testid*='conversation-turn'],[data-message-author-role='assistant'],div.agent-turn,article"
+        }
+        return """
+            function smFreshImages() {
+                var baseline = window.__sm_ai_baseline;
+                if (!baseline || !baseline.images) return [];
+                var scope = ${gson.toJson(scope)};
+                var excluded = 'form,nav,aside,header,user-query,[data-user-message-bubble],[data-message-author-role="user"],[data-cds-composer-attachments-row]';
+                return Array.from(document.querySelectorAll('img')).filter(function(img) {
+                    if (!img.complete || img.naturalWidth < 256 || img.naturalHeight < 256) return false;
+                    var style = window.getComputedStyle(img);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    if (img.getBoundingClientRect().width < 120) return false;
+                    if (!img.closest(scope) || img.closest(excluded)) return false;
+                    var src = img.currentSrc || img.src || '';
+                    return !!src && baseline.images.indexOf(src) === -1;
+                }).sort(function(a, b) {
+                    return (b.naturalWidth * b.naturalHeight) - (a.naturalWidth * a.naturalHeight);
+                });
+            }
+        """.trimIndent()
+    }
+
+    /** 작성창에서 이 앱이 올린 사본(aibi-NN.jpg)의 삭제 버튼만 찾는다. 대화 기록 안은 제외한다. */
+    private val ownAttachmentHelpers = """
+        function smOwnRemovers() {
+            return Array.from(document.querySelectorAll('button[aria-label]')).filter(function(b) {
+                var label = b.getAttribute('aria-label') || '';
+                // 제공사가 이름을 바꾼 사본도 포함한다(ChatGPT: aibi-01(2).webp).
+                if (!/aibi-\d{2}(\s?\(\d+\))?\.(jpe?g|webp|png)/i.test(label) || !/삭제|제거|remove|delete/i.test(label)) return false;
+                try { return !b.closest(historySelector); } catch (_) { return false; }
+            });
+        }
+        function smOwnDraftText() {
+            var text = input ? String(input.value || input.innerText || input.textContent || '').trim() : '';
+            return !text || text.indexOf('[내가 입력한 내용]') === 0 || text.indexOf('[상황]') === 0 ||
+                text.indexOf('따뜻한 손그림 한국 일상 웹툰') === 0;
+        }
+    """.trimIndent()
+
+    /** 작성창 상태를 개수와 불리언으로만 돌려준다. */
+    fun composerStateScript(provider: DirectAIProvider): String = """
+        (function(){${submissionHelpers(provider)}
+        $ownAttachmentHelpers
+        return JSON.stringify({ready:!!input&&document.readyState!=='loading',count:attachmentCount(),own:smOwnRemovers().length,ownText:smOwnDraftText()});})();
+    """.trimIndent()
+
+    /** 이전 실행이 남긴 이 앱의 사본 하나를 지운다. 사용자의 글이 있으면 아무것도 지우지 않는다. */
+    fun removeOwnAttachmentScript(provider: DirectAIProvider): String = """
+        (function(){${submissionHelpers(provider)}
+        $ownAttachmentHelpers
+        if(window.__sm_cancelled||window.__sm_submit_dispatched||!smOwnDraftText())return false;
+        var buttons=smOwnRemovers();if(!buttons.length)return false;buttons[0].click();return true;})();
+    """.trimIndent()
+
+    data class ComposerState(val ready: Boolean, val count: Int, val own: Int, val ownText: Boolean)
+
+    fun parseComposerState(rawResult: String?): ComposerState {
+        val obj = rawResult?.let(::parseJsonElement)?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return ComposerState(ready = false, count = 0, own = 0, ownText = false)
+        return ComposerState(
+            ready = obj.optBoolean("ready", false),
+            count = obj.optInt("count", 0),
+            own = obj.optInt("own", 0),
+            ownText = obj.optBoolean("ownText", false)
+        )
+    }
 
     /** 현재 어시스턴트 메시지 기준선(baseline)을 페이지 JS 전역 상태에 기록하는 스크립트 */
     fun recordBaselineScript(provider: DirectAIProvider): String {
@@ -798,12 +917,13 @@ object ExternalAIScripts {
                         hasChallenge: hasChallenge,
                         recordedAt: Date.now()
                     };
-                    return JSON.stringify({
-                        success: true,
-                        data: window.__sm_ai_baseline
-                    });
+                    var summary = JSON.stringify({ success: true, data: window.__sm_ai_baseline });
+                    // 이미지 주소는 새 이미지 판별용으로 페이지 안에만 두고 앱으로 돌려주지 않는다.
+                    window.__sm_ai_baseline.images = Array.from(document.images).slice(0, 300)
+                        .map(function(img) { return img.currentSrc || img.src || ''; });
+                    return summary;
                 } catch (e) {
-                    window.__sm_ai_baseline = { count: 0, lastText: '', lastId: '', isLoggedIn: true, hasChallenge: false, recordedAt: Date.now() };
+                    window.__sm_ai_baseline = { count: 0, lastText: '', lastId: '', images: [], isLoggedIn: true, hasChallenge: false, recordedAt: Date.now() };
                     return JSON.stringify({ success: false, error: e.message || String(e) });
                 }
             })();
@@ -925,7 +1045,7 @@ object ExternalAIScripts {
                     var isTextField = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
                     var current = (isTextField ? el.value : (el.innerText || el.textContent || '')).trim();
                     var isPreviousAIBIDraft = current.indexOf('[내가 입력한 내용]') === 0 ||
-                        current.indexOf('[상황]') === 0;
+                        current.indexOf('[상황]') === 0 || current.indexOf('따뜻한 손그림 한국 일상 웹툰') === 0;
 
                     // 이전 시도에서 같은 문구가 남아 있으면 성공으로 인정
                     if (current === text.trim()) {
@@ -1015,8 +1135,12 @@ object ExternalAIScripts {
     fun submitPromptScript(provider: DirectAIProvider, attemptNumber: Int): String = """
         (function(){
             ${submissionHelpers(provider)}
+            $aibiGateScript
             var b=sendButton();
-            if(!b)return JSON.stringify({success:false,error:'SEND_NOT_READY'});
+            var smGenerating=${providerSelectors(provider).generating}.some(function(selector){try{return Array.from(document.querySelectorAll(selector)).some(visible);}catch(_){return false;}});
+            var smExpected=window.__sm_expected_attachments||0;
+            var smAttachmentsReady=smExpected===0||attachmentCount()===smExpected;
+            if(aibiGate({phase:"send",cancelled:window.__sm_cancelled===true,attempted:window.__sm_submit_dispatched===true,generating:smGenerating,attachmentsReady:smAttachmentsReady,ready:!!b})!=="send")return JSON.stringify({success:false,error:'SEND_NOT_READY'});
             window.__sm_submit_dispatched=true;
             b.click();
             return JSON.stringify({success:true,modality:'BUTTON_CLICK',attempt:1});
@@ -1121,7 +1245,7 @@ object ExternalAIScripts {
     }
 
     /** 생성 관찰 및 답변 추출 스크립트 */
-    fun extractAnswerScript(provider: DirectAIProvider): String {
+    fun extractAnswerScript(provider: DirectAIProvider, includeImage: Boolean = false): String {
         val config = providerSelectors(provider)
         return """
             (function() {
@@ -1132,6 +1256,7 @@ object ExternalAIScripts {
                     var preCodeSelectors = ${config.preCode};
                     var errorSelectors = ${config.error};
                     var challengeSelectors = ${config.challenge};
+                    var includeImage = $includeImage;
 
                     function queryAll(selectors) {
                         for (var i = 0; i < selectors.length; i++) {
@@ -1194,46 +1319,76 @@ object ExternalAIScripts {
                     var isGenerating = queryAll(generatingSelectors).some(isVisible);
 
                     // 4. 어시스턴트 메시지 추출
+                    ${generatedImageHelpers(provider)}
                     var assistantEls = queryAll(assistantSelectors);
                     var currentCount = assistantEls.length;
-                    if (currentCount === 0) {
-                        return JSON.stringify({
-                            newAnswer: false,
-                            generating: isGenerating,
-                            text: ''
-                        });
+
+                    var newAssistantEls = currentCount > baseline.count
+                        ? assistantEls.slice(baseline.count)
+                        : (currentCount > 0 ? [assistantEls[currentCount - 1]] : []);
+
+                    // 2027-01 실기기 관측: Gemini 는 생성 이미지 블록(수정 버튼 등)을 답변 글 노드 안에 둔다.
+                    // 본문이 없으면 그 버튼 문구가 답변으로 읽혔으므로 화면 요소는 빼고 읽는다.
+                    // ChatGPT 는 후속 제안 버튼의 aria-hidden 복제본을 답변 글 안에 두므로 함께 제외한다.
+                    var chromeSelector = 'generated-image,single-image,.attachment-container,.generated-images,button,[role="button"],message-actions,[aria-hidden="true"]';
+                    function answerText(node) {
+                        if (!node.querySelector(chromeSelector)) return (node.innerText || node.textContent || '').trim();
+                        return Array.from(node.childNodes).map(function(child) {
+                            if (child.nodeType === 3) return (child.textContent || '').trim();
+                            if (child.nodeType !== 1 || child.matches(chromeSelector)) return '';
+                            return answerText(child);
+                        }).filter(Boolean).join('\n');
                     }
 
-                    var latestEl = assistantEls[currentCount - 1];
-
-                    // pre code 블록 우선 추출
-                    var rawText = '';
-                    var codeEls = [];
-                    for (var p = 0; p < preCodeSelectors.length; p++) {
-                        try {
-                            var found = latestEl.querySelectorAll(preCodeSelectors[p]);
-                            if (found && found.length > 0) {
-                                codeEls = Array.from(found);
-                                break;
-                            }
-                        } catch (_) {}
+                    function extractTextFromEl(el) {
+                        var codeEls = [];
+                        for (var p = 0; p < preCodeSelectors.length; p++) {
+                            try {
+                                var found = el.querySelectorAll(preCodeSelectors[p]);
+                                if (found && found.length > 0) {
+                                    codeEls = Array.from(found);
+                                    break;
+                                }
+                            } catch (_) {}
+                        }
+                        if (codeEls.length > 0) {
+                            return codeEls.map(function(c) { return (c.textContent || c.innerText || '').trim(); })
+                                .filter(Boolean)
+                                .join('\n\n');
+                        }
+                        return answerText(el);
                     }
 
-                    if (codeEls.length > 0) {
-                        rawText = codeEls.map(function(c) { return (c.textContent || c.innerText || '').trim(); })
-                            .filter(Boolean)
-                            .join('\n\n');
-                    } else {
-                        rawText = (latestEl.innerText || latestEl.textContent || '').trim();
+                    var rawText = newAssistantEls.map(extractTextFromEl).filter(Boolean).join('\n\n');
+
+                    var imageUrl = '';
+                    if (includeImage) {
+                        var fresh = smFreshImages();
+                        if (fresh.length > 0) imageUrl = fresh[0].currentSrc || fresh[0].src || '';
                     }
 
-                    var hasNewAnswer = rawText.length > 0 &&
+                    var hasNewText = rawText.length > 0 &&
                         (currentCount > baseline.count || rawText !== (baseline.lastText || ''));
+                    var hasNewImage = includeImage && imageUrl.length > 0;
+                    var hasNewAnswer = hasNewText || hasNewImage;
+
+                    $aibiGateScript
+                    var gateResult = aibiGate({
+                        phase: "result",
+                        cancelled: window.__sm_cancelled === true,
+                        fresh: hasNewAnswer,
+                        stable: !isGenerating,
+                        generating: isGenerating,
+                        applied: false
+                    });
+                    var accepted = gateResult === "accept" || (isGenerating && gateResult === "wait" && hasNewAnswer);
 
                     return JSON.stringify({
-                        newAnswer: hasNewAnswer,
+                        newAnswer: accepted,
                         generating: isGenerating,
-                        text: hasNewAnswer ? rawText : ''
+                        text: accepted ? rawText : '',
+                        imageDataUrl: null,
+                        imageUrl: accepted && imageUrl ? imageUrl : null
                     });
                 } catch (err) {
                     return JSON.stringify({
@@ -1245,6 +1400,90 @@ object ExternalAIScripts {
                 }
             })();
         """.trimIndent()
+    }
+
+    /** 안정화된 최종 어시스턴트 응답의 대표 이미지를 한 번만 추출하거나 WebView 렌더 캡처 좌표를 반환한다. */
+    fun extractStableImageScript(provider: DirectAIProvider, expectedImageUrl: String? = null): String {
+        val expectedUrlJson = gson.toJson(expectedImageUrl ?: "")
+        return """
+            (function() {
+                try {
+                    ${generatedImageHelpers(provider)}
+                    var expectedImageUrl = $expectedUrlJson;
+                    var imgs = smFreshImages();
+                    if (imgs.length === 0) return JSON.stringify({ found: false });
+                    var targetImg = expectedImageUrl
+                        ? imgs.find(function(img) { return (img.currentSrc || img.src || '') === expectedImageUrl; })
+                        : imgs[0];
+                    if (!targetImg) {
+                        return JSON.stringify({ found: false });
+                    }
+                    try { targetImg.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+                    var dataUrl = '';
+                    try {
+                        var maxDim = 1080;
+                        var scale = Math.min(1, maxDim / Math.max(targetImg.naturalWidth, targetImg.naturalHeight));
+                        var cw = Math.max(1, Math.round(targetImg.naturalWidth * scale));
+                        var ch = Math.max(1, Math.round(targetImg.naturalHeight * scale));
+                        var canvas = document.createElement('canvas');
+                        canvas.width = cw;
+                        canvas.height = ch;
+                        var ctx = canvas.getContext('2d');
+                        if (ctx) {
+                            ctx.drawImage(targetImg, 0, 0, cw, ch);
+                            dataUrl = canvas.toDataURL('image/png');
+                        }
+                    } catch (_) {
+                        dataUrl = '';
+                    }
+                    var r = targetImg.getBoundingClientRect();
+                    var vw = window.innerWidth || document.documentElement.clientWidth || 1;
+                    var vh = window.innerHeight || document.documentElement.clientHeight || 1;
+                    var left = Math.max(0, r.left);
+                    var top = Math.max(0, r.top);
+                    var right = Math.min(vw, r.right);
+                    var bottom = Math.min(vh, r.bottom);
+                    var cwRect = right - left;
+                    var chRect = bottom - top;
+                    var inViewport = cwRect > 1 && chRect > 1;
+                    if (!dataUrl && !inViewport) {
+                        return JSON.stringify({ found: false });
+                    }
+                    return JSON.stringify({
+                        found: true,
+                        dataUrl: dataUrl || null,
+                        left: left / vw,
+                        top: top / vh,
+                        width: cwRect / vw,
+                        height: chRect / vh
+                    });
+                } catch (_) {
+                    return JSON.stringify({ found: false });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    data class StableImageCaptureTarget(
+        val found: Boolean,
+        val dataUrl: String? = null,
+        val left: Float = 0f,
+        val top: Float = 0f,
+        val width: Float = 0f,
+        val height: Float = 0f
+    )
+
+    fun parseStableImageCaptureResult(raw: String?): StableImageCaptureTarget {
+        val obj = raw?.let(::parseJsonElement)?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return StableImageCaptureTarget(found = false)
+        return StableImageCaptureTarget(
+            found = obj.optBoolean("found", false),
+            dataUrl = obj.optNullableString("dataUrl"),
+            left = obj.optFloat("left", 0f),
+            top = obj.optFloat("top", 0f),
+            width = obj.optFloat("width", 0f),
+            height = obj.optFloat("height", 0f)
+        )
     }
 
     /** 오류 감지 스크립트 */
@@ -1693,7 +1932,9 @@ object ExternalAIScripts {
                 ExternalAIPollResult(
                     newAnswer = jsonObject.optBoolean("newAnswer", false),
                     generating = jsonObject.optBoolean("generating", false),
-                    text = jsonObject.optString("text", "")
+                    text = jsonObject.optString("text", ""),
+                    imageDataUrl = jsonObject.optNullableString("imageDataUrl"),
+                    imageUrl = jsonObject.optNullableString("imageUrl")
                 )
             } else {
                 ExternalAIPollResult(newAnswer = false, generating = false, text = "")
@@ -1970,6 +2211,7 @@ object ExternalAIScripts {
                 ),
                 attachmentConfirmed = toJsonArray(
                     listOf(
+                        "[data-composer-attachments] img",
                         "div[data-testid*='attachment']",
                         "img[alt='Uploaded image']",
                         "button[aria-label*='uploaded image' i]",
@@ -2066,6 +2308,8 @@ object ExternalAIScripts {
                 attachmentMenuActionText = toJsonArray(emptyList()),
                 attachmentConfirmed = toJsonArray(
                     listOf(
+                        // 2027-01 실기기 관측: 미리보기는 data-testid 없이 #file-thumbnail[data-cds-attachment] 다.
+                        "[data-cds-composer-attachments-row] [data-cds-attachment]",
                         "div[data-testid='file-thumbnail']",
                         "div[data-testid*='attachment']"
                     )
@@ -2152,6 +2396,12 @@ object ExternalAIScripts {
         val value = get(key) ?: return defaultValue
         if (value.isJsonNull || !value.isJsonPrimitive) return defaultValue
         return runCatching { value.asInt }.getOrDefault(defaultValue)
+    }
+
+    private fun JsonObject.optFloat(key: String, defaultValue: Float = 0f): Float {
+        val value = get(key) ?: return defaultValue
+        if (value.isJsonNull || !value.isJsonPrimitive) return defaultValue
+        return runCatching { value.asFloat }.getOrDefault(defaultValue)
     }
 
     private fun JsonObject.optString(key: String, defaultValue: String = ""): String {

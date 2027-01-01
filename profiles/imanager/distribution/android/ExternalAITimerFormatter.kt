@@ -18,16 +18,26 @@ object ExternalAITimerFormatter {
         }
     }
 
-    fun formatWaitingStatus(seconds: Long): String {
-        return "남은 시간 ${formatCountdown(remainingSeconds(seconds))}"
+    fun formatWaitingStatus(
+        seconds: Long,
+        timeoutSeconds: Long = GENERATION_TIMEOUT_SECONDS
+    ): String {
+        return "남은 시간 ${formatCountdown(remainingSeconds(seconds, timeoutSeconds))}"
     }
 
-    fun remainingSeconds(elapsedSeconds: Long): Long {
-        return (GENERATION_TIMEOUT_SECONDS - elapsedSeconds).coerceAtLeast(0L)
+    fun remainingSeconds(
+        elapsedSeconds: Long,
+        timeoutSeconds: Long = GENERATION_TIMEOUT_SECONDS
+    ): Long {
+        return (timeoutSeconds - elapsedSeconds).coerceAtLeast(0L)
     }
 
-    fun progress(elapsedSeconds: Long): Float {
-        return remainingSeconds(elapsedSeconds).toFloat() / GENERATION_TIMEOUT_SECONDS.toFloat()
+    fun progress(
+        elapsedSeconds: Long,
+        timeoutSeconds: Long = GENERATION_TIMEOUT_SECONDS
+    ): Float {
+        val safeTimeout = timeoutSeconds.coerceAtLeast(1L)
+        return remainingSeconds(elapsedSeconds, safeTimeout).toFloat() / safeTimeout.toFloat()
     }
 
     fun formatCountdown(remainingSeconds: Long): String {

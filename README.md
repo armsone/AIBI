@@ -34,6 +34,16 @@ AIBI(AI Browser Interface)는 사용자가 공식 AI 웹사이트에 직접 로�
 
 공통 엔진과 플랫폼별 미디어 파이프라인은 `packages/`, 개인정보를 제거한 provider 회귀 상태는 `fixtures/`에 있습니다. 설치된 Codex 스킬 `/Users/armsone/.codex/skills/aibi`는 이 기준 원본과 동기화합니다.
 
+## 공통 게이트 점검
+
+전송·결과 판정은 `packages/runtime/aibi-gate.js`를 AIBI, HanTool, Stargram Apple·Android에 같은 사본으로 둡니다. 아래는 AIBI portable runtime만 확인하는 명령입니다.
+
+```sh
+node tests/gate-integration.test.js --portable
+```
+
+합성 상태 검사이므로 실제 제공사 화면이나 기기 동작을 증명하지 않습니다. 전체 점검 범위, 한계, 전파 전에 필요한 host별 증거는 `docs/provider-change-playbook.md`를 따릅니다.
+
 ## 이식 앱 업데이트
 
 공통 참조 엔진은 `packages/`, 앱별 안전한 배포 단위는 `profiles/<host>/distribution/`, 설치 대상 allowlist는 `consumers/`에서 관리합니다. Stargram Apple·Android(`imanager` 호환 프로필)와 DenimDex Apple·Android가 등록되어 있습니다.
