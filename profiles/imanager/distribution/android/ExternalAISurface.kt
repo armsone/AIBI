@@ -433,7 +433,7 @@ fun ExternalAISurface(
             if (startsWithDraft || !wv.prepareFreshAIBIComposer(provider) { record("composer_cleared") }) {
                 record("composer_draft_present")
                 activeFallbackReason = ExternalAIFallbackReason.COMPOSER_HAS_DRAFT
-                wv.awaitAIBIComposer(provider) { it.count == 0 && it.own == 0 }
+                wv.awaitAIBIComposer(provider) { it.availableForInput }
                 activeFallbackReason = null
             }
             composerPrepared = true
@@ -455,8 +455,8 @@ fun ExternalAISurface(
                 activeFallbackReason = ExternalAIFallbackReason.ATTACHMENT_FAILED
                 isAutoFilling = false
                 wv.awaitAIBIComposer(provider) { state ->
-                    if (state.count == 0 && state.own == 0) sawEmptyComposer = true
-                    state.count == attachments.size && (state.own == attachments.size || sawEmptyComposer)
+                    if (state.availableForInput) sawEmptyComposer = true
+                    state.ownText && state.count == attachments.size && (state.own == attachments.size || sawEmptyComposer)
                 }
                 activeFallbackReason = null
                 detectedFallbackReason = null
@@ -1475,7 +1475,7 @@ internal suspend fun WebView.prepareFreshAIBIComposer(
         stable = if (state.ready && state == previous) stable + 1 else 0
         previous = state
         if (stable >= COMPOSER_STABLE_SAMPLES) {
-            if (state.count == 0 && state.own == 0) return true
+            if (state.availableForInput) return true
             if (state.own == 0 || state.count > state.own || !state.ownText) return false
             if (evaluateForAIBI(ExternalAIScripts.removeOwnAttachmentScript(provider)) != "true") return false
             onCleared()
@@ -1483,9 +1483,7 @@ internal suspend fun WebView.prepareFreshAIBIComposer(
         }
         delay(COMPOSER_SAMPLE_MS)
     }
-    // 입력창이 끝내 없으면(로그인 화면 등) 기존 입력 단계가 실패를 알린다.
-    val last = previous ?: return true
-    return last.count == 0 && last.own == 0
+    return previous?.availableForInput == true
 }
 
 /** 사용자가 화면에서 직접 정리하거나 첨부할 때까지 기다린다. 앱은 여기서 파일을 올리지 않는다. */

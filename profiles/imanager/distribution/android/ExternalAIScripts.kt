@@ -807,7 +807,7 @@ object ExternalAIScripts {
                     if (img.getBoundingClientRect().width < 120) return false;
                     if (!img.closest(scope) || img.closest(excluded)) return false;
                     var src = img.currentSrc || img.src || '';
-                    return !!src && baseline.images.indexOf(src) === -1;
+                    return !!src && !baseline.images.has(src);
                 }).sort(function(a, b) {
                     return (b.naturalWidth * b.naturalHeight) - (a.naturalWidth * a.naturalHeight);
                 });
@@ -827,8 +827,7 @@ object ExternalAIScripts {
         }
         function smOwnDraftText() {
             var text = input ? String(input.value || input.innerText || input.textContent || '').trim() : '';
-            return !text || text.indexOf('[내가 입력한 내용]') === 0 || text.indexOf('[상황]') === 0 ||
-                text.indexOf('따뜻한 손그림 한국 일상 웹툰') === 0;
+            return !text || text === String(window.__sm_last_filled || '').trim();
         }
     """.trimIndent()
 
@@ -847,7 +846,9 @@ object ExternalAIScripts {
         var buttons=smOwnRemovers();if(!buttons.length)return false;buttons[0].click();return true;})();
     """.trimIndent()
 
-    data class ComposerState(val ready: Boolean, val count: Int, val own: Int, val ownText: Boolean)
+    data class ComposerState(val ready: Boolean, val count: Int, val own: Int, val ownText: Boolean) {
+        val availableForInput: Boolean get() = ready && ownText && count == 0 && own == 0
+    }
 
     fun parseComposerState(rawResult: String?): ComposerState {
         val obj = rawResult?.let(::parseJsonElement)?.takeIf { it.isJsonObject }?.asJsonObject
@@ -919,11 +920,15 @@ object ExternalAIScripts {
                     };
                     var summary = JSON.stringify({ success: true, data: window.__sm_ai_baseline });
                     // 이미지 주소는 새 이미지 판별용으로 페이지 안에만 두고 앱으로 돌려주지 않는다.
-                    window.__sm_ai_baseline.images = Array.from(document.images).slice(0, 300)
-                        .map(function(img) { return img.currentSrc || img.src || ''; });
+                    var knownImages = new Set();
+                    Array.from(document.images).forEach(function(img) {
+                        if (img.currentSrc) knownImages.add(img.currentSrc);
+                        if (img.src) knownImages.add(img.src);
+                    });
+                    window.__sm_ai_baseline.images = knownImages;
                     return summary;
                 } catch (e) {
-                    window.__sm_ai_baseline = { count: 0, lastText: '', lastId: '', images: [], isLoggedIn: true, hasChallenge: false, recordedAt: Date.now() };
+                    window.__sm_ai_baseline = { count: 0, lastText: '', lastId: '', images: null, isLoggedIn: true, hasChallenge: false, recordedAt: Date.now() };
                     return JSON.stringify({ success: false, error: e.message || String(e) });
                 }
             })();
@@ -1044,8 +1049,6 @@ object ExternalAIScripts {
 
                     var isTextField = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
                     var current = (isTextField ? el.value : (el.innerText || el.textContent || '')).trim();
-                    var isPreviousAIBIDraft = current.indexOf('[내가 입력한 내용]') === 0 ||
-                        current.indexOf('[상황]') === 0 || current.indexOf('따뜻한 손그림 한국 일상 웹툰') === 0;
 
                     // 이전 시도에서 같은 문구가 남아 있으면 성공으로 인정
                     if (current === text.trim()) {
@@ -1054,7 +1057,7 @@ object ExternalAIScripts {
                     }
 
                     // force가 아닌 경우 사용자 직접 입력 텍스트 보존
-                    if (!force && current.length > 0 && current !== window.__sm_last_filled && !isPreviousAIBIDraft) {
+                    if (!force && current.length > 0 && current !== String(window.__sm_last_filled || '').trim()) {
                         return JSON.stringify({
                             success: false,
                             inputFound: true,
